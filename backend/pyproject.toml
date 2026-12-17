@@ -19,3 +19,9 @@ dev = [
     "pytest>=8.3.0",
     "ruff>=0.8.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.File"]

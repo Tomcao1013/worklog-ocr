@@ -25,6 +25,8 @@
 worklog-ocr/
 ├── README.md              # 项目总览
 ├── DESIGN.md              # MVP 完整设计文档（数据表、校验规则、API、OCR 抽象层）
+├── UI_UX_DESIGN.md        # Web UI/UX 设计规范与交互细节
+├── CHANGELOG.md           # 版本更新记录
 ├── .env.example           # 环境变量配置模板
 ├── backend/               # FastAPI 后端
 │   ├── pyproject.toml     # Python 依赖（uv 管理）
@@ -46,7 +48,29 @@ worklog-ocr/
     └── data/              # SQLite 数据库文件
 ```
 
+## 快速启动
+
+```bash
+# 1. 启动后端（默认 http://127.0.0.1:8000）
+cd backend
+uv sync
+uv run uvicorn app.main:app --reload
+
+# 2. 新开终端启动前端（默认 http://localhost:5173）
+cd frontend
+npm install
+npm run dev
+```
+
+首次启动后端会自动创建 SQLite 数据库（`storage/data/worklog.db`）并初始化默认演示账号：
+- 管理员：`admin` / `admin123`
+- 财务人员：`finance1` / `finance123`、`finance2` / `finance123`
+
+如需切换真实多模态视觉 OCR，请复制 `.env.example` 为 `.env`，设置 `OCR_PROVIDER=vision_api` 并填入 `OCR_API_BASE_URL`、`OCR_API_KEY` 与 `OCR_MODEL`。
+
 ## 文档与进度
 
 - 详细架构、数据库表结构与接口定义见 [DESIGN.md](./DESIGN.md)。
-- **当前状态**：已完成 MVP 设计与项目骨架搭建，待确认后进入具体功能实现。
+- 页面布局、交互细节与视觉规范见 [UI_UX_DESIGN.md](./UI_UX_DESIGN.md)。
+- 版本变更与更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
+- **当前状态**：已完成 MVP v0.1.0 全栈实现与核心链路验证，详细变更见 [CHANGELOG.md](./CHANGELOG.md)。
