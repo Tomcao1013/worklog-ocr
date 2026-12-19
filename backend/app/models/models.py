@@ -1,6 +1,18 @@
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -12,7 +24,6 @@ def utc_now() -> datetime:
 
 class User(Base):
     __tablename__ = "users"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -24,7 +35,6 @@ class User(Base):
 
 class Submission(Base):
     __tablename__ = "submissions"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     submission_no: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     uploader_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=False)
@@ -58,17 +68,34 @@ class Submission(Base):
 
 class SubmissionImage(Base):
     __tablename__ = "submission_images"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     submission_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("submissions.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    file_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    orig_file_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    proc_file_path: Mapped[str] = mapped_column(String(255), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    preprocess_meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     ocr_provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
+    prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     ocr_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     ocr_raw_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Sheet-level header fields
+    sheet_no: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    form_title: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    product_name_raw: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    price_field_text_raw: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    extra_spec_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    normalized_product: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    main_unit_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4), nullable=True)
+    date_columns_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    upper_grand_total_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    upper_grand_total: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Triage & sheet flags
+    triage_status: Mapped[str] = mapped_column(String(16), nullable=False, default="yellow")
+    sheet_flags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_sheet_flags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     submission: Mapped[Submission] = relationship("Submission", back_populates="images")
@@ -76,7 +103,6 @@ class SubmissionImage(Base):
 
 class WorkRecord(Base):
     __tablename__ = "work_records"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     submission_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("submissions.id", ondelete="CASCADE"), index=True, nullable=False
@@ -85,18 +111,100 @@ class WorkRecord(Base):
         Integer, ForeignKey("submission_images.id", ondelete="CASCADE"), index=True, nullable=True
     )
     row_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    section: Mapped[str] = mapped_column(String(24), nullable=False, default="upper_main")
+    block_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    emp_label_raw: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    staff_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False, default="")
     staff_name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
-    staff_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
-    workload: Mapped[float | None] = mapped_column(Float, nullable=True)
-    unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workshop: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    process_type: Mapped[str] = mapped_column(String(24), nullable=False, default="main")
+    product_spec: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quantity_source: Mapped[str] = mapped_column(String(32), nullable=False, default="row_total")
+    unit: Mapped[str] = mapped_column(String(32), nullable=False, default="条")
+    unit_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4), nullable=True)
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_altered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    flags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_flags_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_manually_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ocr_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
 
     submission: Mapped[Submission] = relationship("Submission", back_populates="records")
+    daily_cells: Mapped[list["WorkRecordDailyCell"]] = relationship(
+        "WorkRecordDailyCell",
+        back_populates="record",
+        cascade="all, delete-orphan",
+        order_by="WorkRecordDailyCell.col_index, WorkRecordDailyCell.id",
+    )
+
+
+class WorkRecordDailyCell(Base):
+    __tablename__ = "work_record_daily_cells"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    record_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("work_records.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    col_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    day_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    date_header_raw: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    raw_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_altered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_red_ink: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    record: Mapped[WorkRecord] = relationship("WorkRecord", back_populates="daily_cells")
+
+
+class Employee(Base):
+    __tablename__ = "employees"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    emp_code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    workshop: Mapped[str] = mapped_column(String(64), nullable=False, default="毛条车间")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class PieceRate(Base):
+    __tablename__ = "piece_rates"
+    __table_args__ = (UniqueConstraint("product_key", "process_type", "workshop", name="uq_piece_rate_key"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    product_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    process_type: Mapped[str] = mapped_column(String(24), nullable=False)  # main | chemao | chengmao
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 4), nullable=False)
+    workshop: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    remark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class SpecVocabulary(Base):
+    __tablename__ = "spec_vocabularies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    vocab_type: Mapped[str] = mapped_column(String(24), index=True, nullable=False)  # hint_term | alias_rule
+    category: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="product"
+    )  # product | craft | unit | process
+    raw_pattern: Mapped[str] = mapped_column(String(128), nullable=False)
+    canonical_value: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )

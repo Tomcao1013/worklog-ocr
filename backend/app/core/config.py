@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     OCR_API_KEY: str = ""
     OCR_MODEL: str = "gpt-4o-mini"
     OCR_TIMEOUT_SECONDS: int = 60
+    OCR_IMAGE_MAX_EDGE: int = 2560
+    OCR_STRUCTURED_MODE: str = "auto"
+    OCR_MAX_RETRIES: int = 1
+    OCR_DEFAULT_UNIT: str = "条"
 
     WORKLOAD_HIGH_WARNING_THRESHOLD: float = 500.0
     OCR_LOW_CONFIDENCE_THRESHOLD: float = 0.85

@@ -1,3 +1,23 @@
-from app.models.models import Submission, SubmissionImage, User, WorkRecord, utc_now
+from app.models.models import (
+    Employee,
+    PieceRate,
+    SpecVocabulary,
+    Submission,
+    SubmissionImage,
+    User,
+    WorkRecord,
+    WorkRecordDailyCell,
+    utc_now,
+)
 
-__all__ = ["Submission", "SubmissionImage", "User", "WorkRecord", "utc_now"]
+__all__ = [
+    "Employee",
+    "PieceRate",
+    "SpecVocabulary",
+    "Submission",
+    "SubmissionImage",
+    "User",
+    "WorkRecord",
+    "WorkRecordDailyCell",
+    "utc_now",
+]

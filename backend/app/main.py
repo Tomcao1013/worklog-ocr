@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import admin, auth, files, finance
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
-from app.core.seed import seed_default_users
+from app.core.seed import seed_default_master_data, seed_default_users
 
 
 @asynccontextmanager
@@ -18,6 +18,7 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         seed_default_users(db)
+        seed_default_master_data(db)
     finally:
         db.close()
     yield
