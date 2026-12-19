@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin, auth, files, finance
+from app.api import admin, auth, files, finance, master_data
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.seed import seed_default_master_data, seed_default_users
@@ -46,6 +46,7 @@ app.add_middleware(
 app.include_router(auth.router, prefix="/api")
 app.include_router(finance.router, prefix="/api")
 app.include_router(admin.router, prefix="/api")
+app.include_router(master_data.router, prefix="/api")
 app.include_router(files.router, prefix="/api")
 
 

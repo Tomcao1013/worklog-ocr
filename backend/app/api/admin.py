@@ -1,7 +1,6 @@
-import csv
-import io
 from datetime import UTC, date, datetime
-from urllib.parse import quote
+from decimal import Decimal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -12,7 +11,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import require_admin
 from app.core.security import hash_password
-from app.models import Submission, User, WorkRecord, utc_now
+from app.models import Submission, SubmissionImage, User, WorkRecord, utc_now
 from app.schemas import (
     AdminStats,
     AdminSubmissionListItem,
@@ -23,55 +22,28 @@ from app.schemas import (
     UserOut,
     UserUpdate,
 )
+from app.services.exporter import build_csv_response, build_xlsx_response
 from app.services.serializers import serialize_submission_detail
-from app.services.validation import parse_ocr_snapshot
+from app.services.validation import compute_overall_triage_summary
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-STATUS_LABELS = {
-    "draft": "草稿",
-    "pending_review": "待复核",
-    "approved": "已通过",
-    "rejected": "已退回",
-}
 
-CSV_HEADERS = [
-    "提交单号",
-    "工作日期",
-    "上传人",
-    "提交状态",
-    "提交时间",
-    "审核人",
-    "审核时间",
-    "来源图片",
-    "序号",
-    "工作人员姓名",
-    "工作人员编号",
-    "当天工作量",
-    "单位",
-    "单行备注",
-    "OCR置信度",
-    "财务已核对",
-    "人工修改",
-    "OCR原始值",
-]
+def _sum_submission_amount(records: list[WorkRecord]) -> float:
+    total = sum(
+        (Decimal(str(r.amount)) for r in records if r.amount is not None),
+        Decimal(0),
+    )
+    return float(total)
 
 
-def _safe_csv_text(value: object) -> str:
-    if value is None:
-        return ""
-    text = str(value)
-    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return f"'{text}"
-    return text
-
-
-def _format_dt(dt: datetime | None) -> str:
-    if dt is None:
-        return ""
-    if dt.tzinfo is not None:
-        dt = dt.astimezone()
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+def _submission_detail_options():
+    return (
+        selectinload(Submission.uploader),
+        selectinload(Submission.reviewer),
+        selectinload(Submission.images),
+        selectinload(Submission.records).selectinload(WorkRecord.daily_cells),
+    )
 
 
 def _build_admin_filter_stmt(
@@ -96,7 +68,14 @@ def _build_admin_filter_stmt(
             or_(User.display_name.ilike(kw), User.username.ilike(kw))
         )
         record_match = select(WorkRecord.submission_id).where(
-            or_(WorkRecord.staff_name.ilike(kw), WorkRecord.staff_code.ilike(kw))
+            or_(
+                WorkRecord.staff_name.ilike(kw),
+                WorkRecord.staff_code.ilike(kw),
+                WorkRecord.product_spec.ilike(kw),
+            )
+        )
+        image_match = select(SubmissionImage.submission_id).where(
+            SubmissionImage.sheet_no.ilike(kw)
         )
         stmt = stmt.where(
             or_(
@@ -104,67 +83,10 @@ def _build_admin_filter_stmt(
                 Submission.remark.ilike(kw),
                 Submission.uploader_id.in_(uploader_match),
                 Submission.id.in_(record_match),
+                Submission.id.in_(image_match),
             )
         )
     return stmt
-
-
-def _build_csv_response(submissions: list[Submission], filename: str) -> StreamingResponse:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(CSV_HEADERS)
-
-    for sub in submissions:
-        img_name_map = {img.id: img.original_filename for img in sub.images}
-        uploader_name = sub.uploader.display_name if sub.uploader else ""
-        reviewer_name = sub.reviewer.display_name if sub.reviewer else ""
-        for idx, rec in enumerate(sub.records, start=1):
-            snap = parse_ocr_snapshot(rec.ocr_snapshot_json)
-            if snap is None:
-                edit_label = "手工新增"
-                orig_text = ""
-            elif rec.is_manually_edited:
-                edit_label = "已修改"
-                orig_text = (
-                    f"{snap.get('staff_name', '')} / {snap.get('staff_code', '')} / "
-                    f"{snap.get('workload', '')}{snap.get('unit') or ''}"
-                )
-            else:
-                edit_label = "未修改"
-                orig_text = ""
-
-            writer.writerow(
-                [
-                    _safe_csv_text(sub.submission_no),
-                    sub.work_date.isoformat(),
-                    _safe_csv_text(uploader_name),
-                    STATUS_LABELS.get(sub.status, sub.status),
-                    _format_dt(sub.submitted_at),
-                    _safe_csv_text(reviewer_name),
-                    _format_dt(sub.reviewed_at),
-                    _safe_csv_text(img_name_map.get(rec.image_id or -1, "")),
-                    idx,
-                    _safe_csv_text(rec.staff_name),
-                    _safe_csv_text(rec.staff_code),
-                    "" if rec.workload is None else f"{rec.workload:g}",
-                    _safe_csv_text(rec.unit or ""),
-                    _safe_csv_text(rec.note or ""),
-                    "" if rec.confidence is None else f"{round(rec.confidence * 100)}%",
-                    "是" if rec.is_verified else "否",
-                    edit_label,
-                    _safe_csv_text(orig_text),
-                ]
-            )
-
-    content = ("\ufeff" + buf.getvalue()).encode("utf-8")
-    encoded_name = quote(filename)
-    return StreamingResponse(
-        iter([content]),
-        media_type="text/csv; charset=utf-8-sig",
-        headers={
-            "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
-        },
-    )
 
 
 @router.get("/stats", response_model=AdminStats)
@@ -243,6 +165,9 @@ def list_admin_submissions(
             record_count=len(sub.records),
             manually_edited_count=sum(1 for r in sub.records if r.is_manually_edited),
             verified_count=sum(1 for r in sub.records if r.is_verified),
+            total_amount=_sum_submission_amount(list(sub.records)),
+            sheet_count=sum(1 for img in sub.images if img.sheet_no),
+            triage_summary=compute_overall_triage_summary(list(sub.images)),
             uploader_id=sub.uploader_id,
             uploader_name=sub.uploader.display_name if sub.uploader else "",
             uploader_username=sub.uploader.username if sub.uploader else "",
@@ -263,17 +188,12 @@ def get_admin_submission_detail(
 ) -> SubmissionDetail:
     sub = db.scalar(
         select(Submission)
-        .options(
-            selectinload(Submission.uploader),
-            selectinload(Submission.reviewer),
-            selectinload(Submission.images),
-            selectinload(Submission.records),
-        )
+        .options(*_submission_detail_options())
         .where(Submission.id == submission_id)
     )
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
-    return serialize_submission_detail(sub)
+    return serialize_submission_detail(db, sub)
 
 
 @router.post("/submissions/{submission_id}/review", response_model=SubmissionDetail)
@@ -285,12 +205,7 @@ def review_submission(
 ) -> SubmissionDetail:
     sub = db.scalar(
         select(Submission)
-        .options(
-            selectinload(Submission.uploader),
-            selectinload(Submission.reviewer),
-            selectinload(Submission.images),
-            selectinload(Submission.records),
-        )
+        .options(*_submission_detail_options())
         .where(Submission.id == submission_id)
     )
     if sub is None:
@@ -312,38 +227,31 @@ def review_submission(
 
     sub = db.scalar(
         select(Submission)
-        .options(
-            selectinload(Submission.uploader),
-            selectinload(Submission.reviewer),
-            selectinload(Submission.images),
-            selectinload(Submission.records),
-        )
+        .options(*_submission_detail_options())
         .where(Submission.id == submission_id)
         .execution_options(populate_existing=True)
     )
     assert sub is not None
-    return serialize_submission_detail(sub)
+    return serialize_submission_detail(db, sub)
 
 
 @router.get("/submissions/{submission_id}/export")
 def export_single_submission(
     submission_id: int,
+    export_format: Literal["xlsx", "csv"] = Query(default="xlsx", alias="format"),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     sub = db.scalar(
         select(Submission)
-        .options(
-            selectinload(Submission.uploader),
-            selectinload(Submission.reviewer),
-            selectinload(Submission.images),
-            selectinload(Submission.records),
-        )
+        .options(*_submission_detail_options())
         .where(Submission.id == submission_id)
     )
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
-    return _build_csv_response([sub], f"{sub.submission_no}.csv")
+    if export_format == "csv":
+        return build_csv_response([sub], f"{sub.submission_no}.csv")
+    return build_xlsx_response([sub], f"{sub.submission_no}.xlsx")
 
 
 @router.get("/export")
@@ -353,20 +261,20 @@ def export_filtered_submissions(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     keyword: str | None = Query(default=None),
+    export_format: Literal["xlsx", "csv"] = Query(default="xlsx", alias="format"),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     base_stmt = _build_admin_filter_stmt(status_filter, uploader_id, date_from, date_to, keyword)
     subs = db.scalars(
-        base_stmt.options(
-            selectinload(Submission.uploader),
-            selectinload(Submission.reviewer),
-            selectinload(Submission.images),
-            selectinload(Submission.records),
-        ).order_by(Submission.submitted_at.desc(), Submission.id.desc())
+        base_stmt.options(*_submission_detail_options()).order_by(
+            Submission.submitted_at.desc(), Submission.id.desc()
+        )
     ).all()
     today_str = datetime.now().strftime("%Y%m%d_%H%M")
-    return _build_csv_response(list(subs), f"worklog_export_{today_str}.csv")
+    if export_format == "csv":
+        return build_csv_response(list(subs), f"worklog_export_{today_str}.csv")
+    return build_xlsx_response(list(subs), f"worklog_export_{today_str}.xlsx")
 
 
 @router.get("/users", response_model=list[UserOut])

@@ -1,24 +1,27 @@
-import hashlib
+import io
 from pathlib import Path
 
+import openpyxl
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 
 from app.core import config as config_module
 from app.core import database as db_module
-from app.core.seed import seed_default_users
+from app.core.seed import seed_default_master_data, seed_default_users
 from app.main import app
+from app.services import ocr_pipeline
 from app.services.ocr.mock import MockOCRProvider
 
 
-def _make_png_with_template(target_mod: int) -> bytes:
-    """Create minimal valid PNG-like bytes whose sha256[0] % 3 == target_mod."""
-    header = b"\x89PNG\r\n\x1a\n"
-    for i in range(1000):
-        candidate = header + f"test-image-seed-{i}".encode("ascii")
-        if hashlib.sha256(candidate).digest()[0] % 3 == target_mod:
-            return candidate
-    raise RuntimeError("Could not find matching payload")
+def _make_png_bytes(width: int = 1000, height: int = 1400, color=(255, 255, 255)) -> bytes:
+    """Create real valid PNG bytes via Pillow."""
+    img = Image.new("RGB", (width, height), color=color)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 40, 200, 140], fill=(220, 30, 30))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 @pytest.fixture()
@@ -44,14 +47,14 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main_module, "engine", test_engine)
     monkeypatch.setattr(main_module, "SessionLocal", TestSessionLocal)
 
-    # Speed up mock OCR in tests
-    from app.api import finance as finance_api_module
-
-    monkeypatch.setattr(finance_api_module, "get_ocr_provider", lambda: MockOCRProvider(delay_seconds=0))
+    monkeypatch.setattr(
+        ocr_pipeline, "get_ocr_provider", lambda: MockOCRProvider(delay_seconds=0)
+    )
 
     db_module.Base.metadata.create_all(bind=test_engine)
     with TestSessionLocal() as db:
         seed_default_users(db)
+        seed_default_master_data(db)
 
     def override_get_db():
         db = TestSessionLocal()
@@ -79,6 +82,33 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _record_payload(r: dict, idx: int, **overrides) -> dict:
+    base = {
+        "id": r["id"],
+        "image_id": r["image_id"],
+        "row_index": idx,
+        "section": r["section"],
+        "block_index": r["block_index"],
+        "emp_label_raw": r["emp_label_raw"],
+        "staff_code": r["staff_code"],
+        "staff_name": r["staff_name"],
+        "workshop": r["workshop"],
+        "process_type": r["process_type"],
+        "product_spec": r["product_spec"],
+        "quantity": r["quantity"],
+        "quantity_source": r["quantity_source"],
+        "unit": r["unit"],
+        "unit_price": r["unit_price"],
+        "note": r["note"],
+        "is_verified": r["is_verified"],
+        "is_altered": r["is_altered"],
+        "resolved_flags": r["resolved_flags"],
+        "daily_cells": r["daily_cells"],
+    }
+    base.update(overrides)
+    return base
+
+
 def test_auth_and_role_isolation(client: TestClient):
     # Invalid password
     resp = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
@@ -95,16 +125,19 @@ def test_auth_and_role_isolation(client: TestClient):
     # Finance cannot call admin endpoints
     assert client.get("/api/admin/stats", headers=_auth(f1_token)).status_code == 403
     assert client.get("/api/admin/users", headers=_auth(f1_token)).status_code == 403
+    assert client.get("/api/admin/master-data/employees", headers=_auth(f1_token)).status_code == 403
 
     # Admin cannot call finance endpoints
     assert client.get("/api/finance/submissions", headers=_auth(admin_token)).status_code == 403
 
-    # Finance1 creates submission + uploads image; finance2 cannot access either
-    sub = client.post("/api/finance/submissions", json={"work_date": "2026-12-17"}, headers=_auth(f1_token)).json()
-    img_bytes = _make_png_with_template(0)
+    # Finance1 creates submission + uploads real PNG; finance2 cannot access either
+    sub = client.post(
+        "/api/finance/submissions", json={"work_date": "2026-12-19"}, headers=_auth(f1_token)
+    ).json()
+    img_bytes = _make_png_bytes()
     up = client.post(
         f"/api/finance/submissions/{sub['id']}/images",
-        files=[("files", ("sheet1.png", img_bytes, "image/png"))],
+        files=[("files", ("sample_0018537.png", img_bytes, "image/png"))],
         headers=_auth(f1_token),
     )
     assert up.status_code == 200, up.text
@@ -114,19 +147,24 @@ def test_auth_and_role_isolation(client: TestClient):
     assert client.get(f"/api/files/images/{image_id}", headers=_auth(f2_token)).status_code == 403
     assert client.get(f"/api/files/images/{image_id}").status_code == 401
 
-    # Owner and admin can fetch image
-    assert client.get(f"/api/files/images/{image_id}", headers=_auth(f1_token)).status_code == 200
-    assert client.get(f"/api/files/images/{image_id}", headers=_auth(admin_token)).status_code == 200
+    # Owner and admin can fetch both proc and orig variants
+    proc_resp = client.get(f"/api/files/images/{image_id}?variant=proc", headers=_auth(f1_token))
+    assert proc_resp.status_code == 200
+    assert proc_resp.headers["content-type"].startswith("image/jpeg")
+
+    orig_resp = client.get(f"/api/files/images/{image_id}?variant=orig", headers=_auth(admin_token))
+    assert orig_resp.status_code == 200
+    assert orig_resp.content == img_bytes
 
 
-def test_full_finance_and_admin_lifecycle_and_csv(client: TestClient):
+def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
     admin_token = _login(client, "admin", "admin123")
     f1_token = _login(client, "finance1", "finance123")
 
     # 1. Create empty draft; cannot submit without image & records
     sub = client.post(
         "/api/finance/submissions",
-        json={"work_date": "2026-12-17", "remark": "早班单据"},
+        json={"work_date": "2026-12-19", "remark": "早班单据"},
         headers=_auth(f1_token),
     ).json()
     sub_id = sub["id"]
@@ -134,127 +172,147 @@ def test_full_finance_and_admin_lifecycle_and_csv(client: TestClient):
 
     bad_submit = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
     assert bad_submit.status_code == 400
-    assert "validation" in bad_submit.json()
     assert bad_submit.json()["validation"]["can_submit"] is False
 
-    # 2. Upload 2 images (template 0 & template 1 -> shares E1001 cross-page duplicate + low conf)
-    img0 = _make_png_with_template(0)
-    img1 = _make_png_with_template(1)
+    # 2. Upload 2 real PNGs corresponding to sample 0018537 (16 rows) and sample 0018730 (10 rows)
     up = client.post(
         f"/api/finance/submissions/{sub_id}/images",
         files=[
-            ("files", ("page1.png", img0, "image/png")),
-            ("files", ("page2.png", img1, "image/png")),
+            ("files", ("sample_0018537.png", _make_png_bytes(1000, 1400), "image/png")),
+            ("files", ("sample_0018730.png", _make_png_bytes(1000, 1400), "image/png")),
         ],
         headers=_auth(f1_token),
     )
     assert up.status_code == 200, up.text
-    detail = up.json()
+
+    detail = client.get(f"/api/finance/submissions/{sub_id}", headers=_auth(f1_token)).json()
     assert len(detail["images"]) == 2
-    assert len(detail["records"]) == 11  # 6 + 5
+    assert {img["sheet_no"] for img in detail["images"]} == {"0018537", "0018730"}
+    assert len(detail["records"]) == 26  # 16 + 10
     assert detail["validation"]["can_submit"] is True
-    assert detail["validation"]["warning_count"] >= 4  # duplicates + low conf + zero workload
+    assert detail["validation"]["warning_count"] >= 2
 
-    # Verify cross-page duplicate E1001 detected
-    e1001_ids = [str(r["id"]) for r in detail["records"] if r["staff_code"] == "E1001"]
-    assert len(e1001_ids) == 2
-    for rid in e1001_ids:
-        codes = [w["code"] for w in detail["validation"]["record_issues"][rid]["warnings"]]
-        assert "duplicate_staff_code" in codes
+    # Verify sheet/record flags use 3-tier list format
+    img_18730 = next(img for img in detail["images"] if img["sheet_no"] == "0018730")
+    assert any(f["code"] == "CROSS_PROCESS_DIFF" for f in img_18730["flags"])
+    rec_503 = next(
+        r for r in detail["records"] if r["image_id"] == img_18730["id"] and r["staff_code"] == "503"
+    )
+    rec_503_codes = [f["code"] for f in detail["validation"]["record_issues"].get(str(rec_503["id"]), [])]
+    assert "ALTERED_HANDWRITING" in rec_503_codes
+    assert rec_503["amount"] is not None
+    assert rec_503["process_type"] == "main"
 
-    # 3. Edit first record, break second record (empty name), save draft (should succeed!)
-    records_payload = [
-        {
-            "id": r["id"],
-            "image_id": r["image_id"],
-            "row_index": idx,
-            "staff_name": r["staff_name"],
-            "staff_code": r["staff_code"],
-            "workload": r["workload"],
-            "unit": r["unit"],
-            "note": r["note"],
-            "is_verified": r["is_verified"],
-        }
-        for idx, r in enumerate(detail["records"])
-    ]
-    orig_first_workload = records_payload[0]["workload"]
-    records_payload[0]["workload"] = 135.0
+    # 3. Edit first record, break second record (invalid emp_code), add manual row; save draft succeeds
+    records_payload = [_record_payload(r, idx) for idx, r in enumerate(detail["records"])]
+    orig_first_qty = records_payload[0]["quantity"]
+    records_payload[0]["quantity"] = 200.0
     records_payload[0]["is_verified"] = True
-    records_payload[1]["staff_name"] = ""  # invalid for submit, allowed in draft
+    records_payload[1]["staff_code"] = ""  # red error on submit, allowed in draft
+    records_payload[1]["emp_label_raw"] = ""
 
-    # Add a manually created row
     records_payload.append(
         {
             "id": None,
             "image_id": detail["images"][0]["id"],
             "row_index": len(records_payload),
+            "section": "upper_main",
+            "block_index": 1,
+            "emp_label_raw": "999",
+            "staff_code": "999",
             "staff_name": "手工补录",
-            "staff_code": "E9999",
-            "workload": 50.0,
-            "unit": "件",
+            "workshop": "毛条车间",
+            "process_type": "main",
+            "product_spec": "撕片",
+            "quantity": 50.0,
+            "quantity_source": "manual",
+            "unit": "条",
+            "unit_price": 2.3,
             "note": "漏扫补录",
             "is_verified": True,
+            "is_altered": False,
+            "resolved_flags": [],
+            "daily_cells": [],
         }
     )
 
     saved = client.put(
         f"/api/finance/submissions/{sub_id}",
-        json={"work_date": "2026-12-17", "remark": "早班单据-已核", "records": records_payload},
+        json={"work_date": "2026-12-19", "remark": "早班单据-已核", "records": records_payload},
         headers=_auth(f1_token),
     )
     assert saved.status_code == 200, saved.text
     saved_data = saved.json()
-    assert len(saved_data["records"]) == 12
+    assert len(saved_data["records"]) == 27
 
-    # First record marked manually edited, snapshot preserved
     rec0 = saved_data["records"][0]
     assert rec0["is_manually_edited"] is True
-    assert rec0["ocr_snapshot"]["workload"] == orig_first_workload
+    assert rec0["ocr_snapshot"]["quantity"] == orig_first_qty
+    assert rec0["amount"] == pytest.approx(200.0 * rec0["unit_price"])
 
-    # Manually added record has null snapshot and is_manually_edited=True
-    manual_rec = next(r for r in saved_data["records"] if r["staff_code"] == "E9999")
+    manual_rec = next(r for r in saved_data["records"] if r["staff_code"] == "999")
     assert manual_rec["ocr_snapshot"] is None
     assert manual_rec["is_manually_edited"] is True
+    assert manual_rec["amount"] == pytest.approx(115.0)
 
-    # Submit blocked due to empty staff_name
-    assert client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token)).status_code == 400
+    # Submit blocked due to empty staff_code
+    assert (
+        client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token)).status_code
+        == 400
+    )
 
-    # Fix empty name & submit
-    records_payload = [
-        {
-            "id": r["id"],
-            "image_id": r["image_id"],
-            "row_index": idx,
-            "staff_name": "林芳" if r["id"] == saved_data["records"][1]["id"] else r["staff_name"],
-            "staff_code": r["staff_code"],
-            "workload": r["workload"],
-            "unit": r["unit"],
-            "note": r["note"],
-            "is_verified": r["is_verified"],
-        }
+    # Fix empty staff_code & emp_label_raw & submit
+    orig_second_code = detail["records"][1]["staff_code"]
+    orig_second_label = detail["records"][1]["emp_label_raw"]
+    fixed_records = [
+        _record_payload(
+            r,
+            idx,
+            staff_code=orig_second_code if r["id"] == saved_data["records"][1]["id"] else r["staff_code"],
+            emp_label_raw=orig_second_label if r["id"] == saved_data["records"][1]["id"] else r["emp_label_raw"],
+        )
         for idx, r in enumerate(saved_data["records"])
     ]
-    client.put(f"/api/finance/submissions/{sub_id}", json={"records": records_payload}, headers=_auth(f1_token))
+    client.put(
+        f"/api/finance/submissions/{sub_id}",
+        json={"records": fixed_records},
+        headers=_auth(f1_token),
+    )
     submitted = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
     assert submitted.status_code == 200, submitted.text
     assert submitted.json()["status"] == "pending_review"
 
     # Cannot edit while pending_review
     assert (
-        client.put(f"/api/finance/submissions/{sub_id}", json={"records": records_payload}, headers=_auth(f1_token)).status_code
+        client.put(
+            f"/api/finance/submissions/{sub_id}",
+            json={"records": fixed_records},
+            headers=_auth(f1_token),
+        ).status_code
         == 400
     )
 
-    # 4. Admin stats & filtered list
+    # 4. Admin stats & filtered list (also checks sheet_no, product_spec, total_amount, triage_summary)
     stats = client.get("/api/admin/stats", headers=_auth(admin_token)).json()
     assert stats["pending_review"] == 1
     assert stats["today_submitted"] == 1
 
     admin_list = client.get(
-        "/api/admin/submissions", params={"status": "pending_review", "keyword": "手工补录"}, headers=_auth(admin_token)
+        "/api/admin/submissions",
+        params={"status": "pending_review", "keyword": "0018730"},
+        headers=_auth(admin_token),
     ).json()
     assert admin_list["total"] == 1
-    assert admin_list["items"][0]["manually_edited_count"] == 2  # rec0 edited + manual_rec added
+    item0 = admin_list["items"][0]
+    assert item0["manually_edited_count"] == 2
+    assert item0["sheet_count"] == 2
+    assert item0["total_amount"] > 0
+    assert item0["triage_summary"]["yellow"] >= 1
+
+    # Admin detail returns full 3-tier payload
+    admin_detail = client.get(f"/api/admin/submissions/{sub_id}", headers=_auth(admin_token))
+    assert admin_detail.status_code == 200
+    assert len(admin_detail.json()["records"]) == 27
 
     # 5. Reject without comment fails, with comment succeeds
     assert (
@@ -268,22 +326,20 @@ def test_full_finance_and_admin_lifecycle_and_csv(client: TestClient):
 
     rejected = client.post(
         f"/api/admin/submissions/{sub_id}/review",
-        json={"action": "reject", "review_comment": "第 1 行工作量请再核对"},
+        json={"action": "reject", "review_comment": "第 1 行数量请再核对"},
         headers=_auth(admin_token),
     )
     assert rejected.status_code == 200
     assert rejected.json()["status"] == "rejected"
 
-    # Finance sees rejected count == 1
     f_list = client.get("/api/finance/submissions", headers=_auth(f1_token)).json()
     assert f_list["status_counts"]["rejected"] == 1
 
-    # Finance resubmits
+    # Finance resubmits & admin approves
     resub = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
     assert resub.status_code == 200
     assert resub.json()["status"] == "pending_review"
 
-    # Admin approves
     approved = client.post(
         f"/api/admin/submissions/{sub_id}/review",
         json={"action": "approve", "review_comment": "核对无误"},
@@ -292,16 +348,35 @@ def test_full_finance_and_admin_lifecycle_and_csv(client: TestClient):
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"
 
-    # 6. Single & batch CSV export contain UTF-8 BOM and expected rows
-    csv_single = client.get(f"/api/admin/submissions/{sub_id}/export", headers=_auth(admin_token))
+    # 6. Single & batch XLSX export (default) + CSV export
+    xlsx_single = client.get(
+        f"/api/admin/submissions/{sub_id}/export",
+        params={"format": "xlsx"},
+        headers=_auth(admin_token),
+    )
+    assert xlsx_single.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_single.content))
+    assert wb.sheetnames == ["工资明细", "按员工汇总", "按品名与单价汇总"]
+    assert wb["工资明细"].max_row == 28  # 1 header + 27 rows
+
+    csv_single = client.get(
+        f"/api/admin/submissions/{sub_id}/export",
+        params={"format": "csv"},
+        headers=_auth(admin_token),
+    )
     assert csv_single.status_code == 200
     assert csv_single.content.startswith(b"\xef\xbb\xbf")
     text = csv_single.content.decode("utf-8-sig")
     assert "提交单号" in text
+    assert "品名/工序" in text
     assert "手工补录" in text
-    assert "E9999" in text
+    assert "999" in text
 
-    csv_batch = client.get("/api/admin/export", params={"status": "approved"}, headers=_auth(admin_token))
+    csv_batch = client.get(
+        "/api/admin/export",
+        params={"status": "approved", "format": "csv"},
+        headers=_auth(admin_token),
+    )
     assert csv_batch.status_code == 200
     assert csv_batch.content.startswith(b"\xef\xbb\xbf")
     assert sub["submission_no"] in csv_batch.content.decode("utf-8-sig")
@@ -310,7 +385,6 @@ def test_full_finance_and_admin_lifecycle_and_csv(client: TestClient):
 def test_admin_user_management(client: TestClient):
     admin_token = _login(client, "admin", "admin123")
 
-    # Create finance3
     created = client.post(
         "/api/admin/users",
         json={"username": "finance3", "display_name": "王芳-财务", "password": "password123"},
@@ -319,7 +393,6 @@ def test_admin_user_management(client: TestClient):
     assert created.status_code == 201, created.text
     uid = created.json()["id"]
 
-    # Duplicate username rejected
     dup = client.post(
         "/api/admin/users",
         json={"username": "finance3", "display_name": "重复", "password": "password123"},
@@ -327,25 +400,38 @@ def test_admin_user_management(client: TestClient):
     )
     assert dup.status_code == 400
 
-    # Reset password
     assert (
-        client.patch(f"/api/admin/users/{uid}", json={"password": "newpass456"}, headers=_auth(admin_token)).status_code
+        client.patch(
+            f"/api/admin/users/{uid}", json={"password": "newpass456"}, headers=_auth(admin_token)
+        ).status_code
         == 200
     )
-    assert client.post("/api/auth/login", json={"username": "finance3", "password": "password123"}).status_code == 401
+    assert (
+        client.post(
+            "/api/auth/login", json={"username": "finance3", "password": "password123"}
+        ).status_code
+        == 401
+    )
     f3_token = _login(client, "finance3", "newpass456")
 
-    # Deactivate user -> login & existing token blocked
     assert (
-        client.patch(f"/api/admin/users/{uid}", json={"is_active": False}, headers=_auth(admin_token)).status_code
+        client.patch(
+            f"/api/admin/users/{uid}", json={"is_active": False}, headers=_auth(admin_token)
+        ).status_code
         == 200
     )
-    assert client.post("/api/auth/login", json={"username": "finance3", "password": "newpass456"}).status_code == 403
+    assert (
+        client.post(
+            "/api/auth/login", json={"username": "finance3", "password": "newpass456"}
+        ).status_code
+        == 403
+    )
     assert client.get("/api/auth/me", headers=_auth(f3_token)).status_code == 401
 
-    # Admin cannot deactivate self
     me_id = client.get("/api/auth/me", headers=_auth(admin_token)).json()["id"]
     assert (
-        client.patch(f"/api/admin/users/{me_id}", json={"is_active": False}, headers=_auth(admin_token)).status_code
+        client.patch(
+            f"/api/admin/users/{me_id}", json={"is_active": False}, headers=_auth(admin_token)
+        ).status_code
         == 400
     )
