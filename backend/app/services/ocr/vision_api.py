@@ -7,27 +7,21 @@ from pathlib import Path
 import httpx
 
 from app.core.config import settings
-from app.services.ocr.base import OCRProvider, OCRRecord
+from app.services.ocr.base import OCRProvider
+from app.services.ocr.prompt_builder import build_extraction_prompt
+from app.services.ocr.schema import RawSheetExtraction, parse_raw_sheet_extraction
 
-VISION_PROMPT = """你是一个严谨的财务单据 OCR 提取助手。请从图片中识别出所有工作人员的当天工作量明细。
-请严格返回合法的 JSON 对象，不要包含额外解释，格式如下：
-{
-  "records": [
-    {
-      "staff_name": "姓名",
-      "staff_code": "员工编号",
-      "workload": 120.0,
-      "unit": "件",
-      "confidence": 0.95,
-      "note": null
-    }
-  ]
-}
-要求：
-1. workload 必须是数字（float/int）。
-2. 如果无法确定某行字迹，请尽量给出识别结果并降低 confidence（0~1 之间）。
-3. 如果单据没有单位列，unit 填 null。
-"""
+_fallback_to_json_object: bool = False
+
+_REPAIR_MESSAGE = (
+    "上一次输出不是合法 JSON。请仅输出单个合法的 JSON 对象，不要包含解释或多余字符。"
+)
+
+
+def reset_structured_mode_cache() -> None:
+    """Reset the process-level json_schema -> json_object fallback cache."""
+    global _fallback_to_json_object
+    _fallback_to_json_object = False
 
 
 def _extract_json_payload(content: str) -> dict:
@@ -35,15 +29,53 @@ def _extract_json_payload(content: str) -> dict:
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
     if fence_match:
         cleaned = fence_match.group(1).strip()
-    return json.loads(cleaned)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise TypeError("Vision API 返回的 JSON 不是对象")
+    return parsed
+
+
+def _build_response_format(mode: str) -> dict:
+    if mode == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "raw_sheet_extraction",
+                "strict": True,
+                "schema": RawSheetExtraction.model_json_schema(),
+            },
+        }
+    return {"type": "json_object"}
+
+
+def _is_schema_unsupported_error(resp: httpx.Response) -> bool:
+    if resp.status_code not in {400, 422}:
+        return False
+    body_lower = resp.text.lower()
+    return "response_format" in body_lower or "json_schema" in body_lower
 
 
 class VisionAPIOCRProvider(OCRProvider):
     name = "vision_api"
 
-    async def extract(self, image_path: Path) -> tuple[list[OCRRecord], dict]:
+    async def extract(
+        self, image_path: Path, vocab_terms: list[str] | None = None
+    ) -> tuple[RawSheetExtraction, dict]:
+        global _fallback_to_json_object
+
         if not settings.OCR_API_KEY:
             raise RuntimeError("未配置 OCR_API_KEY，无法调用 vision_api 识别引擎")
+
+        configured_mode = (settings.OCR_STRUCTURED_MODE or "auto").strip().lower()
+        if configured_mode not in {"auto", "json_schema", "json_object"}:
+            raise ValueError(f"Unsupported OCR_STRUCTURED_MODE: {settings.OCR_STRUCTURED_MODE}")
+
+        if configured_mode == "json_object" or (
+            configured_mode == "auto" and _fallback_to_json_object
+        ):
+            mode = "json_object"
+        else:
+            mode = "json_schema"
 
         mime_type, _ = mimetypes.guess_type(str(image_path))
         if mime_type not in {"image/jpeg", "image/png", "image/webp"}:
@@ -57,31 +89,78 @@ class VisionAPIOCRProvider(OCRProvider):
             "Authorization": f"Bearer {settings.OCR_API_KEY}",
             "Content-Type": "application/json",
         }
-        body = {
-            "model": settings.OCR_MODEL,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": VISION_PROMPT},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
-            ],
-        }
+        terms = vocab_terms or []
+        max_retries = max(0, int(settings.OCR_MAX_RETRIES))
+
+        built = build_extraction_prompt(terms, include_schema_hint=(mode == "json_object"))
+        messages: list[dict] = [
+            {"role": "system", "content": built.system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": built.user_prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            },
+        ]
+
+        fallback_attempted = False
+        repair_attempts = 0
 
         async with httpx.AsyncClient(timeout=settings.OCR_TIMEOUT_SECONDS) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
-            raw_response = resp.json()
+            while True:
+                body = {
+                    "model": settings.OCR_MODEL,
+                    "temperature": 0,
+                    "response_format": _build_response_format(mode),
+                    "messages": messages,
+                }
+                resp = await client.post(url, headers=headers, json=body)
 
-        content = raw_response["choices"][0]["message"]["content"]
-        parsed = _extract_json_payload(content)
-        raw_records = parsed.get("records", [])
-        if not isinstance(raw_records, list):
-            raise TypeError("Vision API 返回的 records 字段不是数组")
+                if (
+                    configured_mode == "auto"
+                    and mode == "json_schema"
+                    and not fallback_attempted
+                    and _is_schema_unsupported_error(resp)
+                ):
+                    _fallback_to_json_object = True
+                    fallback_attempted = True
+                    mode = "json_object"
+                    built = build_extraction_prompt(terms, include_schema_hint=True)
+                    messages = [
+                        {"role": "system", "content": built.system_prompt},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": built.user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ]
+                    continue
 
-        records = [OCRRecord(**item) for item in raw_records]
-        return records, {"provider": self.name, "model": settings.OCR_MODEL, "raw": raw_response}
+                resp.raise_for_status()
+                raw_response = resp.json()
+                content = raw_response["choices"][0]["message"]["content"]
+
+                try:
+                    parsed = _extract_json_payload(content)
+                except json.JSONDecodeError:
+                    if repair_attempts >= max_retries:
+                        raise
+                    repair_attempts += 1
+                    messages = [
+                        *messages,
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": _REPAIR_MESSAGE},
+                    ]
+                    continue
+
+                extracted = parse_raw_sheet_extraction(parsed)
+                return extracted, {
+                    "provider": self.name,
+                    "model": settings.OCR_MODEL,
+                    "prompt_version": built.prompt_version,
+                    "structured_mode_used": mode,
+                    "raw": raw_response,
+                }
