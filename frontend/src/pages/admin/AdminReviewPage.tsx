@@ -2,16 +2,20 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
+  FileSpreadsheet,
   Loader2,
   XCircle,
 } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { adminApi } from '../../api/endpoints'
-import type { SubmissionDetail, WorkRecord } from '../../api/types'
-import { apiRecordToClient, DEFAULT_THRESHOLDS, validateClientSubmission } from '../../api/validation'
+import type { ExportFormat, SubmissionDetail, WorkRecord } from '../../api/types'
+import { collectNavigationIssues, computePreviewAmount, type IssueTarget } from '../../api/validation'
 import { SplitPane } from '../../components/layout/SplitPane'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
@@ -19,12 +23,42 @@ import { NarrowScreenGuard } from '../../components/ui/EmptyState'
 import { Modal } from '../../components/ui/Modal'
 import { useToast } from '../../components/ui/Toast'
 import { ImageViewer } from '../../components/workbench/ImageViewer'
-import { RecordTable } from '../../components/workbench/RecordTable'
-import { ValidationBar, type ReviewFilter, type ViewScope } from '../../components/workbench/ValidationBar'
+import { RecordTable, type FocusField, type FocusTarget } from '../../components/workbench/RecordTable'
+import { SheetHeaderCard } from '../../components/workbench/SheetHeaderCard'
+import {
+  ValidationBar,
+  type AdminRecordFilter,
+  type ViewScope,
+} from '../../components/workbench/ValidationBar'
 import { useAuth } from '../../stores/auth'
 import { formatDateTime, STATUS_META } from '../../utils/format'
 
-const REJECT_PHRASES = ['工作量与原图不符', '存在重复记录', '图片模糊请重拍']
+const REJECT_PHRASES = ['数量与原图不符', '单价与工价标准不符', '存在重复记录', '图片模糊请重拍']
+
+function mapIssueFieldToFocusField(issue: IssueTarget): FocusField | undefined {
+  if (issue.code === 'ROW_SUM_MISMATCH') return 'daily_cells'
+  switch (issue.field) {
+    case 'staff_code':
+    case 'emp_label_raw':
+      return 'staff_code'
+    case 'staff_name':
+      return 'staff_name'
+    case 'product_spec':
+      return 'product_spec'
+    case 'quantity':
+      return 'quantity'
+    case 'unit_price':
+      return 'unit_price'
+    case 'daily_cells':
+      return 'daily_cells'
+    default:
+      return undefined
+  }
+}
+
+function recordHasFlagIssue(record: WorkRecord): boolean {
+  return (record.flags || []).some((f) => f.severity === 'error' || f.severity === 'warning')
+}
 
 export function AdminReviewPage() {
   const { id } = useParams<{ id: string }>()
@@ -36,26 +70,30 @@ export function AdminReviewPage() {
 
   const [loading, setLoading] = useState(true)
   const [submission, setSubmission] = useState<SubmissionDetail | null>(null)
-  const [records, setRecords] = useState<WorkRecord[]>([])
   const [activeImageId, setActiveImageId] = useState<number | null>(null)
   const [scope, setScope] = useState<ViewScope>('current')
-  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>('all')
+  const [adminFilter, setAdminFilter] = useState<AdminRecordFilter>('all')
+
+  const [activeIssueIndex, setActiveIssueIndex] = useState(-1)
+  const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null)
+  const [focusedSheetField, setFocusedSheetField] = useState<string | null>(null)
 
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectComment, setRejectComment] = useState('')
   const [approveOpen, setApproveOpen] = useState(false)
   const [approveComment, setApproveComment] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [exporting, setExporting] = useState(false)
+  const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
 
   const loadDetail = useCallback(async () => {
     setLoading(true)
     try {
       const detail = await adminApi.getSubmission(submissionId)
       setSubmission(detail)
-      setRecords(detail.records.map(apiRecordToClient))
       setActiveImageId((prev) =>
-        prev !== null && detail.images.some((i) => i.id === prev) ? prev : detail.images[0]?.id ?? null,
+        prev !== null && detail.images.some((i) => i.id === prev)
+          ? prev
+          : (detail.images[0]?.id ?? null),
       )
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '加载复验详情失败', 'error')
@@ -69,59 +107,102 @@ export function AdminReviewPage() {
     void loadDetail()
   }, [loadDetail])
 
-  const validation = useMemo(
-    () =>
-      validateClientSubmission(
-        submission?.images || [],
-        records,
-        submission?.validation?.thresholds || DEFAULT_THRESHOLDS,
-      ),
-    [submission, records],
+  const records = useMemo(() => submission?.records || [], [submission])
+  const images = useMemo(() => submission?.images || [], [submission])
+
+  const activeImage = useMemo(
+    () => images.find((img) => img.id === activeImageId) || images[0] || null,
+    [images, activeImageId],
+  )
+
+  const navigationIssues = useMemo(
+    () => (submission ? collectNavigationIssues(submission) : []),
+    [submission],
   )
 
   const scopedRecords = useMemo(() => {
-    const imgs = submission?.images || []
-    if (scope === 'current' && activeImageId !== null && imgs.length >= 2) {
-      return records.filter((r) => r.image_id === activeImageId)
+    if (scope === 'current' && activeImage && images.length >= 2) {
+      return records.filter((r) => r.image_id === activeImage.id)
     }
     const orderMap = new Map<number, number>()
-    imgs.forEach((img, idx) => orderMap.set(img.id, idx))
+    images.forEach((img, idx) => orderMap.set(img.id, idx))
     return [...records].sort((a, b) => {
       const oa = a.image_id !== null ? (orderMap.get(a.image_id) ?? 9999) : 9999
       const ob = b.image_id !== null ? (orderMap.get(b.image_id) ?? 9999) : 9999
       if (oa !== ob) return oa - ob
       return a.row_index - b.row_index
     })
-  }, [records, scope, activeImageId, submission?.images])
+  }, [records, scope, activeImage, images])
 
   const filterCounts = useMemo(() => {
     let edited = 0
-    let lowConfidence = 0
-    let otherWarning = 0
+    let issues = 0
     for (const r of scopedRecords) {
       if (r.ocr_snapshot === null || r.is_manually_edited) edited++
-      const warnings = validation.record_issues[r.client_key]?.warnings || []
-      if (warnings.some((w) => w.code === 'low_confidence')) lowConfidence++
-      if (warnings.some((w) => w.code !== 'low_confidence')) otherWarning++
+      if (recordHasFlagIssue(r)) issues++
     }
-    return { edited, lowConfidence, otherWarning }
-  }, [scopedRecords, validation])
+    return { edited, issues }
+  }, [scopedRecords])
 
   const visibleRecords = useMemo(() => {
-    if (reviewFilter === 'all') return scopedRecords
+    if (adminFilter === 'all') return scopedRecords
     return scopedRecords.filter((r) => {
-      if (reviewFilter === 'edited') return r.ocr_snapshot === null || r.is_manually_edited
-      const warnings = validation.record_issues[r.client_key]?.warnings || []
-      if (reviewFilter === 'low_confidence') return warnings.some((w) => w.code === 'low_confidence')
-      if (reviewFilter === 'other_warning') return warnings.some((w) => w.code !== 'low_confidence')
+      if (adminFilter === 'edited') return r.ocr_snapshot === null || r.is_manually_edited
+      if (adminFilter === 'issues') return recordHasFlagIssue(r)
       return true
     })
-  }, [reviewFilter, scopedRecords, validation])
+  }, [adminFilter, scopedRecords])
 
   const currentImageRecordCount = useMemo(() => {
-    if (activeImageId === null) return records.length
-    return records.filter((r) => r.image_id === activeImageId).length
-  }, [records, activeImageId])
+    if (!activeImage) return records.length
+    return records.filter((r) => r.image_id === activeImage.id).length
+  }, [records, activeImage])
+
+  const totalAmount = useMemo(() => {
+    let sum = 0
+    for (const r of records) {
+      const amt = computePreviewAmount(r.quantity, r.unit_price) ?? r.amount
+      if (amt !== null && Number.isFinite(amt)) sum += amt
+    }
+    return Number(sum.toFixed(2))
+  }, [records])
+
+  const navigateToIssue = useCallback(
+    (issue: IssueTarget) => {
+      if (issue.imageId !== null && issue.imageId !== activeImageId) {
+        setActiveImageId(issue.imageId)
+      }
+      if (issue.kind === 'sheet') {
+        setScope('current')
+        setFocusTarget(null)
+        setFocusedSheetField(issue.field)
+      } else if (issue.recordId !== undefined) {
+        if (adminFilter !== 'all') setAdminFilter('all')
+        setFocusedSheetField(null)
+        setFocusTarget({
+          recordId: issue.recordId,
+          field: mapIssueFieldToFocusField(issue),
+          seq: Date.now(),
+        })
+      }
+    },
+    [activeImageId, adminFilter],
+  )
+
+  const handleNextIssue = () => {
+    if (navigationIssues.length === 0) return
+    const nextIdx = (activeIssueIndex + 1) % navigationIssues.length
+    setActiveIssueIndex(nextIdx)
+    navigateToIssue(navigationIssues[nextIdx])
+  }
+
+  const handlePrevIssue = () => {
+    if (navigationIssues.length === 0) return
+    const prevIdx =
+      activeIssueIndex <= 0 ? navigationIssues.length - 1 : activeIssueIndex - 1
+    setActiveIssueIndex(prevIdx)
+    navigateToIssue(navigationIssues[prevIdx])
+  }
 
   const handleReview = async (action: 'approve' | 'reject') => {
     if (!submission) return
@@ -134,7 +215,6 @@ export function AdminReviewPage() {
     try {
       const updated = await adminApi.reviewSubmission(submission.id, action, comment)
       setSubmission(updated)
-      setRecords(updated.records.map(apiRecordToClient))
       setRejectOpen(false)
       setApproveOpen(false)
       setRejectComment('')
@@ -148,16 +228,16 @@ export function AdminReviewPage() {
     }
   }
 
-  const handleExport = async () => {
+  const handleExport = async (format: ExportFormat) => {
     if (!submission) return
-    setExporting(true)
+    setExportingFormat(format)
     try {
-      await adminApi.exportSingle(submission.id, submission.submission_no)
-      showToast('CSV 导出已开始', 'success')
+      await adminApi.exportSingle(submission.id, format, submission.submission_no)
+      showToast(format === 'xlsx' ? 'Excel (.xlsx) 导出已开始' : 'CSV 导出已开始', 'success')
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
     } finally {
-      setExporting(false)
+      setExportingFormat(null)
     }
   }
 
@@ -172,6 +252,7 @@ export function AdminReviewPage() {
 
   const meta = STATUS_META[submission.status]
   const isPending = submission.status === 'pending_review'
+  const currentIssue = activeIssueIndex >= 0 ? navigationIssues[activeIssueIndex] : null
 
   return (
     <NarrowScreenGuard backLabel="返回审核总览" onBack={() => navigate('/admin/submissions')}>
@@ -199,6 +280,9 @@ export function AdminReviewPage() {
               </span>
               <span className="tabular-nums whitespace-nowrap">· 日期 {submission.work_date}</span>
               <span className="tabular-nums whitespace-nowrap">
+                · 合计 <strong className="font-semibold text-blue-700">¥{totalAmount.toFixed(2)}</strong>
+              </span>
+              <span className="hidden tabular-nums whitespace-nowrap xl:inline">
                 · 提交 {formatDateTime(submission.submitted_at, true)}
               </span>
               {submission.remark && (
@@ -213,14 +297,27 @@ export function AdminReviewPage() {
             <Button
               variant={isPending ? 'outline' : 'primary'}
               size="sm"
-              loading={exporting}
-              onClick={handleExport}
+              loading={exportingFormat === 'xlsx'}
+              disabled={exportingFormat !== null}
+              onClick={() => void handleExport('xlsx')}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              导出 Excel (.xlsx)
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={exportingFormat === 'csv'}
+              disabled={exportingFormat !== null}
+              onClick={() => void handleExport('csv')}
+              title="导出 UTF-8 CSV 平面明细"
             >
               <Download className="h-3.5 w-3.5" />
-              导出 CSV
+              CSV
             </Button>
             {isPending && (
               <>
+                <span className="h-4 w-px bg-slate-200" />
                 <Button variant="danger-outline" size="sm" onClick={() => setRejectOpen(true)}>
                   <XCircle className="h-3.5 w-3.5" />
                   退回修改
@@ -260,37 +357,89 @@ export function AdminReviewPage() {
           defaultRatio={45}
           left={
             <ImageViewer
-              images={submission.images}
-              activeImageId={activeImageId}
-              onSelectImage={setActiveImageId}
+              images={images}
+              activeImageId={activeImage?.id ?? null}
+              onSelectImage={(imgId) => {
+                setActiveImageId(imgId)
+                setFocusedSheetField(null)
+              }}
               records={records}
-              validation={validation}
               editable={false}
             />
           }
           right={
             <>
               <ValidationBar
-                mode="readonly"
-                imageCount={submission.images.length}
+                validation={submission.validation}
+                imageCount={images.length}
                 scope={scope}
                 onScopeChange={setScope}
                 currentImageRecordCount={currentImageRecordCount}
                 totalRecordCount={records.length}
-                reviewFilter={reviewFilter}
-                onReviewFilterChange={setReviewFilter}
+                readOnly
+                adminFilter={adminFilter}
+                onAdminFilterChange={setAdminFilter}
                 editedCount={filterCounts.edited}
-                lowConfidenceCount={filterCounts.lowConfidence}
-                otherWarningCount={filterCounts.otherWarning}
+                adminIssueCount={filterCounts.issues}
               />
+
+              {/* Issue navigation strip for admin review */}
+              {navigationIssues.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/70 px-3.5 py-1.5 text-xs">
+                  <div className="flex min-w-0 items-center gap-1.5 text-amber-900">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span className="shrink-0 font-medium tabular-nums">
+                      未确认异常 {navigationIssues.length} 处
+                    </span>
+                    {currentIssue && (
+                      <span className="truncate text-amber-800" title={currentIssue.message}>
+                        · {currentIssue.message}
+                      </span>
+                    )}
+                  </div>
+                  <div className="inline-flex shrink-0 items-center overflow-hidden rounded-md border border-amber-300 bg-white text-xs">
+                    <button
+                      type="button"
+                      onClick={handlePrevIssue}
+                      className="inline-flex items-center gap-0.5 px-2 py-0.5 text-slate-700 hover:bg-amber-50 cursor-pointer"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>上一处</span>
+                    </button>
+                    <span className="border-x border-amber-200 bg-amber-50/60 px-2 py-0.5 text-[11px] font-medium text-amber-900 tabular-nums">
+                      {activeIssueIndex >= 0 ? activeIssueIndex + 1 : 0}/{navigationIssues.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleNextIssue}
+                      className="inline-flex items-center gap-0.5 px-2 py-0.5 text-slate-700 hover:bg-amber-50 cursor-pointer"
+                    >
+                      <span>下一处</span>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {scope === 'current' && activeImage && (
+                <SheetHeaderCard
+                  image={activeImage}
+                  readOnly
+                  focusedField={focusedSheetField}
+                />
+              )}
+
               <RecordTable
                 mode="readonly"
-                images={submission.images}
-                activeImageId={activeImageId}
+                images={images}
+                activeImageId={activeImage?.id ?? null}
                 scope={scope}
                 records={visibleRecords}
-                validation={validation}
-                onSelectImage={setActiveImageId}
+                focusTarget={focusTarget}
+                onSelectImage={(imgId) => {
+                  setActiveImageId(imgId)
+                  setFocusedSheetField(null)
+                }}
               />
             </>
           }
@@ -336,7 +485,7 @@ export function AdminReviewPage() {
             rows={4}
             value={rejectComment}
             onChange={(e) => setRejectComment(e.target.value)}
-            placeholder="请填写退回原因，财务人员将在页面顶部看到"
+            placeholder="请填写退回原因，财务人员将在工作台顶部看到"
             autoFocus
             className="w-full rounded-lg border border-slate-300 p-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
           />
@@ -363,7 +512,15 @@ export function AdminReviewPage() {
           }
         >
           <p className="mb-3 text-sm text-slate-600">
-            确认 <strong className="font-semibold text-slate-900 tabular-nums">{submission.submission_no}</strong> 的明细与原图核对无误？
+            确认{' '}
+            <strong className="font-semibold text-slate-900 tabular-nums">
+              {submission.submission_no}
+            </strong>{' '}
+            （共 {images.length} 张单据 · {records.length} 条明细 · 合计{' '}
+            <strong className="font-semibold text-blue-700 tabular-nums">
+              ¥{totalAmount.toFixed(2)}
+            </strong>
+            ）与原图核对无误？
           </p>
           <textarea
             rows={3}

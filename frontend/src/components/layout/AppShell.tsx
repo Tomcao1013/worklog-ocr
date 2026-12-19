@@ -42,6 +42,13 @@ export function AppShell({ children, fullHeight = false }: AppShellProps) {
           badgeClass: 'bg-blue-600 text-white',
         },
         {
+          to: '/admin/master-data',
+          label: '主数据',
+          active: location.pathname.startsWith('/admin/master-data'),
+          badge: 0,
+          badgeClass: '',
+        },
+        {
           to: '/admin/users',
           label: '账号管理',
           active: location.pathname.startsWith('/admin/users'),

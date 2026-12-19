@@ -136,9 +136,10 @@ export function FinanceSubmissionsPage() {
               <table className="w-full min-w-[820px] border-collapse text-left text-sm">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <tr>
-                    <th className="px-4 py-3">单号</th>
-                    <th className="px-4 py-3">工作日期</th>
-                    <th className="px-4 py-3">原图 / 明细</th>
+                    <th className="px-4 py-3">提交单号</th>
+                    <th className="px-4 py-3">记账日期</th>
+                    <th className="px-4 py-3">单据 / 明细</th>
+                    <th className="px-4 py-3 text-right">工资总额</th>
                     <th className="px-4 py-3">状态</th>
                     <th className="px-4 py-3">提交时间</th>
                     <th className="px-4 py-3">备注 / 退回原因</th>
@@ -161,7 +162,37 @@ export function FinanceSubmissionsPage() {
                         </td>
                         <td className="px-4 py-3 text-slate-700 tabular-nums">{item.work_date}</td>
                         <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
-                          {item.image_count} 图 · {item.record_count} 条
+                          <div>
+                            {item.image_count} 图
+                            {item.sheet_count > 0 && ` (${item.sheet_count} 单)`} · {item.record_count} 条
+                          </div>
+                          {((item.triage_summary?.green ?? 0) > 0 ||
+                            (item.triage_summary?.yellow ?? 0) > 0 ||
+                            (item.triage_summary?.red ?? 0) > 0) && (
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
+                              {(item.triage_summary?.green ?? 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 text-emerald-700">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                                  {item.triage_summary.green}
+                                </span>
+                              )}
+                              {(item.triage_summary?.yellow ?? 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 text-amber-700">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                                  {item.triage_summary.yellow}
+                                </span>
+                              )}
+                              {(item.triage_summary?.red ?? 0) > 0 && (
+                                <span className="inline-flex items-center gap-1 text-rose-700">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                                  {item.triage_summary.red}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-slate-900 tabular-nums">
+                          ¥{Number(item.total_amount || 0).toFixed(2)}
                         </td>
                         <td className="px-4 py-3">
                           <Badge tone={meta.tone}>{meta.label}</Badge>

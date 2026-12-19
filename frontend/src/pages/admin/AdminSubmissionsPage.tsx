@@ -5,13 +5,20 @@ import {
   ChevronRight,
   Download,
   FileSearch,
+  FileSpreadsheet,
   Loader2,
   RotateCcw,
   Search,
 } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { adminApi } from '../../api/endpoints'
-import type { AdminStats, AdminSubmissionListItem, User } from '../../api/types'
+import type {
+  AdminStats,
+  AdminSubmissionListItem,
+  ExportFormat,
+  TriageSummary,
+  User,
+} from '../../api/types'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { EmptyState } from '../../components/ui/EmptyState'
@@ -20,6 +27,35 @@ import { useAuth } from '../../stores/auth'
 import { formatDateTime, STATUS_META, todayIsoDate } from '../../utils/format'
 
 const PAGE_SIZE = 20
+
+function TriageDots({ summary }: { summary?: TriageSummary }) {
+  const green = summary?.green ?? 0
+  const yellow = summary?.yellow ?? 0
+  const red = summary?.red ?? 0
+  if (green === 0 && yellow === 0 && red === 0) return null
+  return (
+    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] tabular-nums">
+      {green > 0 && (
+        <span className="inline-flex items-center gap-1 text-emerald-700" title={`绿灯单据 ${green} 张`}>
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+          {green}
+        </span>
+      )}
+      {yellow > 0 && (
+        <span className="inline-flex items-center gap-1 text-amber-700" title={`黄灯单据 ${yellow} 张`}>
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+          {yellow}
+        </span>
+      )}
+      {red > 0 && (
+        <span className="inline-flex items-center gap-1 text-rose-700" title={`红灯单据 ${red} 张`}>
+          <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+          {red}
+        </span>
+      )}
+    </div>
+  )
+}
 
 export function AdminSubmissionsPage() {
   const { showToast } = useToast()
@@ -33,7 +69,7 @@ export function AdminSubmissionsPage() {
   })
   const [uploaders, setUploaders] = useState<User[]>([])
 
-  // Filters (default: pending_review per UI_UX_DESIGN.md)
+  // Filters (default: pending_review)
   const [status, setStatus] = useState<string>('pending_review')
   const [uploaderId, setUploaderId] = useState<string>('')
   const [dateFrom, setDateFrom] = useState<string>('')
@@ -43,7 +79,8 @@ export function AdminSubmissionsPage() {
   const [page, setPage] = useState(1)
 
   const [loading, setLoading] = useState(true)
-  const [exporting, setExporting] = useState(false)
+  const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
+  const [exportingRowId, setExportingRowId] = useState<number | null>(null)
   const [items, setItems] = useState<AdminSubmissionListItem[]>([])
   const [total, setTotal] = useState(0)
 
@@ -123,21 +160,36 @@ export function AdminSubmissionsPage() {
     setPage(1)
   }
 
-  const handleExport = async () => {
-    setExporting(true)
+  const handleExportFiltered = async (format: ExportFormat) => {
+    setExportingFormat(format)
     try {
-      await adminApi.exportFiltered({
-        status,
-        uploader_id: uploaderId || undefined,
-        date_from: dateFrom || undefined,
-        date_to: dateTo || undefined,
-        keyword: keyword || undefined,
-      })
-      showToast('CSV 导出已开始', 'success')
+      await adminApi.exportFiltered(
+        {
+          status,
+          uploader_id: uploaderId || undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+          keyword: keyword || undefined,
+        },
+        format,
+      )
+      showToast(format === 'xlsx' ? 'Excel (.xlsx) 批量导出已开始' : 'CSV 批量导出已开始', 'success')
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
     } finally {
-      setExporting(false)
+      setExportingFormat(null)
+    }
+  }
+
+  const handleExportSingle = async (item: AdminSubmissionListItem) => {
+    setExportingRowId(item.id)
+    try {
+      await adminApi.exportSingle(item.id, 'xlsx', item.submission_no)
+      showToast(`已开始导出 ${item.submission_no}.xlsx`, 'success')
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
+    } finally {
+      setExportingRowId(null)
     }
   }
 
@@ -269,8 +321,8 @@ export function AdminSubmissionsPage() {
               type="text"
               value={keywordInput}
               onChange={(e) => setKeywordInput(e.target.value)}
-              placeholder="搜单号 / 上传人 / 员工"
-              className="h-8 w-48 rounded-lg border border-slate-200 pr-2.5 pl-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+              placeholder="搜提交单号 / No单号 / 员工"
+              className="h-8 w-52 rounded-lg border border-slate-200 pr-2.5 pl-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
             />
           </div>
 
@@ -284,16 +336,29 @@ export function AdminSubmissionsPage() {
           </button>
         </div>
 
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={total === 0 || exporting}
-          loading={exporting}
-          onClick={handleExport}
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span className="tabular-nums">导出当前筛选 CSV（共 {total} 笔）</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={total === 0 || exportingFormat !== null}
+            loading={exportingFormat === 'xlsx'}
+            onClick={() => void handleExportFiltered('xlsx')}
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span className="tabular-nums">导出 Excel (.xlsx)（共 {total} 笔）</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={total === 0 || exportingFormat !== null}
+            loading={exportingFormat === 'csv'}
+            onClick={() => void handleExportFiltered('csv')}
+            title="导出当前筛选条件的 CSV 文件"
+          >
+            <Download className="h-3.5 w-3.5" />
+            CSV
+          </Button>
+        </div>
       </div>
 
       {/* Table */}
@@ -312,13 +377,14 @@ export function AdminSubmissionsPage() {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[900px] border-collapse text-left text-sm">
+              <table className="w-full min-w-[980px] border-collapse text-left text-sm">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <tr>
-                    <th className="px-4 py-3">单号</th>
-                    <th className="px-4 py-3">工作日期</th>
+                    <th className="px-4 py-3">提交单号</th>
+                    <th className="px-4 py-3">记账日期</th>
                     <th className="px-4 py-3">上传人</th>
-                    <th className="px-4 py-3">原图 / 明细</th>
+                    <th className="px-4 py-3">单据 / 明细</th>
+                    <th className="px-4 py-3 text-right">工资总额</th>
                     <th className="px-4 py-3">人工修正</th>
                     <th className="px-4 py-3">状态</th>
                     <th className="px-4 py-3">提交时间</th>
@@ -337,11 +403,23 @@ export function AdminSubmissionsPage() {
                           >
                             {item.submission_no}
                           </Link>
+                          {item.remark && (
+                            <p className="mt-0.5 max-w-[180px] truncate text-[11px] font-normal text-slate-400" title={item.remark}>
+                              {item.remark}
+                            </p>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-slate-700 tabular-nums">{item.work_date}</td>
                         <td className="px-4 py-3 text-slate-800">{item.uploader_name}</td>
                         <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
-                          {item.image_count} 图 · {item.record_count} 条
+                          <div>
+                            {item.image_count} 图
+                            {item.sheet_count > 0 && ` (${item.sheet_count} 单)`} · {item.record_count} 条
+                          </div>
+                          <TriageDots summary={item.triage_summary} />
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-slate-900 tabular-nums">
+                          ¥{Number(item.total_amount || 0).toFixed(2)}
                         </td>
                         <td className="px-4 py-3">
                           {item.manually_edited_count > 0 ? (
@@ -359,14 +437,26 @@ export function AdminSubmissionsPage() {
                           {formatDateTime(item.submitted_at)}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <Link to={`/admin/submissions/${item.id}`}>
+                          <div className="inline-flex items-center gap-1.5">
                             <Button
                               size="xs"
-                              variant={item.status === 'pending_review' ? 'primary' : 'outline'}
+                              variant="ghost"
+                              loading={exportingRowId === item.id}
+                              disabled={exportingRowId !== null}
+                              onClick={() => void handleExportSingle(item)}
+                              title="导出 Excel (.xlsx)"
                             >
-                              {item.status === 'pending_review' ? '去复验' : '查看'}
+                              <FileSpreadsheet className="h-3.5 w-3.5" />
                             </Button>
-                          </Link>
+                            <Link to={`/admin/submissions/${item.id}`}>
+                              <Button
+                                size="xs"
+                                variant={item.status === 'pending_review' ? 'primary' : 'outline'}
+                              >
+                                {item.status === 'pending_review' ? '去复验' : '查看'}
+                              </Button>
+                            </Link>
+                          </div>
                         </td>
                       </tr>
                     )

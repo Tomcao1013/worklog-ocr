@@ -4,6 +4,7 @@ import { Loader2 } from 'lucide-react'
 import type { UserRole } from './api/types'
 import { AppShell } from './components/layout/AppShell'
 import { ToastProvider } from './components/ui/Toast'
+import { AdminMasterDataPage } from './pages/admin/AdminMasterDataPage'
 import { AdminReviewPage } from './pages/admin/AdminReviewPage'
 import { AdminSubmissionsPage } from './pages/admin/AdminSubmissionsPage'
 import { AdminUsersPage } from './pages/admin/AdminUsersPage'
@@ -92,6 +93,14 @@ export function App() {
               element={
                 <RequireRole role="admin" fullHeight>
                   <AdminReviewPage />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/admin/master-data"
+              element={
+                <RequireRole role="admin">
+                  <AdminMasterDataPage />
                 </RequireRole>
               }
             />
