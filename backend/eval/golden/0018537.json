@@ -1,0 +1,25 @@
+{
+  "filename_hint": "sample_0018537.jpg",
+  "expected_sheet_no": "0018537",
+  "expected_main_price": 2.3,
+  "expected_records": [
+    {"staff_code": "506", "process_type": "main", "quantity": 189, "unit_price": 2.3},
+    {"staff_code": "514", "process_type": "main", "quantity": 210, "unit_price": 2.3},
+    {"staff_code": "504", "process_type": "main", "quantity": 312, "unit_price": 2.3},
+    {"staff_code": "505", "process_type": "main", "quantity": 320, "unit_price": 2.3},
+    {"staff_code": "542", "process_type": "main", "quantity": 410, "unit_price": 2.3},
+    {"staff_code": "401", "process_type": "main", "quantity": 350, "unit_price": 2.3},
+    {"staff_code": "503", "process_type": "main", "quantity": 340, "unit_price": 2.3},
+    {"staff_code": "516", "process_type": "main", "quantity": 380, "unit_price": 2.3},
+    {"staff_code": "524", "process_type": "main", "quantity": 390, "unit_price": 2.3},
+    {"staff_code": "526", "process_type": "main", "quantity": 405, "unit_price": 2.3},
+    {"staff_code": "400", "process_type": "main", "quantity": 338, "unit_price": 2.3},
+    {"staff_code": "545", "process_type": "main", "quantity": 340, "unit_price": 2.3},
+    {"staff_code": "516", "process_type": "chemao", "quantity": 923, "unit_price": 0.57},
+    {"staff_code": "526", "process_type": "chemao", "quantity": 853, "unit_price": 0.57},
+    {"staff_code": "506", "process_type": "chemao", "quantity": 2208, "unit_price": 0.57},
+    {"staff_code": "504", "process_type": "chengmao", "quantity": 3984, "unit_price": 0.07}
+  ],
+  "expected_sheet_flags": ["DATE_SEQ_ANOMALY"],
+  "expected_record_flags": ["ROW_SUM_MISMATCH"]
+}

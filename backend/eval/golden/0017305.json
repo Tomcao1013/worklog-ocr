@@ -1,0 +1,21 @@
+{
+  "filename_hint": "sample_0017305.jpg",
+  "expected_sheet_no": "0017305",
+  "expected_main_price": 2.5,
+  "expected_records": [
+    {"staff_code": "71", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "72", "process_type": "main", "quantity": 55, "unit_price": 2.5},
+    {"staff_code": "73", "process_type": "main", "quantity": 55, "unit_price": 2.5},
+    {"staff_code": "74", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "75", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "76", "process_type": "main", "quantity": 55, "unit_price": 2.5},
+    {"staff_code": "77", "process_type": "main", "quantity": 55, "unit_price": 2.5},
+    {"staff_code": "78", "process_type": "main", "quantity": 55, "unit_price": 2.5},
+    {"staff_code": "79", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "80", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "154", "process_type": "main", "quantity": 56, "unit_price": 2.5},
+    {"staff_code": "155", "process_type": "main", "quantity": 56, "unit_price": 2.5}
+  ],
+  "expected_sheet_flags": ["GRAND_TOTAL_MISSING"],
+  "expected_record_flags": ["MISSING_ROW_TOTAL", "UNKNOWN_EMP_ID"]
+}

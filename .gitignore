@@ -21,6 +21,9 @@ storage/data/*
 storage/uploads/*
 !storage/uploads/.gitkeep
 
+# Local Golden Set workshop photos (may contain PII/payroll info)
+backend/eval/images/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -1,0 +1,19 @@
+{
+  "filename_hint": "sample_0018730.jpg",
+  "expected_sheet_no": "0018730",
+  "expected_main_price": 2.12,
+  "expected_records": [
+    {"staff_code": "503", "process_type": "main", "quantity": 206, "unit_price": 2.12},
+    {"staff_code": "504", "process_type": "main", "quantity": 150, "unit_price": 2.12},
+    {"staff_code": "505", "process_type": "main", "quantity": 140, "unit_price": 2.12},
+    {"staff_code": "516", "process_type": "main", "quantity": 160, "unit_price": 2.12},
+    {"staff_code": "524", "process_type": "main", "quantity": 135, "unit_price": 2.12},
+    {"staff_code": "526", "process_type": "main", "quantity": 130, "unit_price": 2.12},
+    {"staff_code": "545", "process_type": "main", "quantity": 126, "unit_price": 2.12},
+    {"staff_code": "516", "process_type": "chemao", "quantity": 525, "unit_price": 0.6},
+    {"staff_code": "526", "process_type": "chemao", "quantity": 523, "unit_price": 0.6},
+    {"staff_code": "504", "process_type": "chengmao", "quantity": 1047, "unit_price": 0.07}
+  ],
+  "expected_sheet_flags": ["ALTERED_HANDWRITING", "CROSS_PROCESS_DIFF"],
+  "expected_record_flags": ["ALTERED_HANDWRITING", "LOW_CONFIDENCE"]
+}
