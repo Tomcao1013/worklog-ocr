@@ -1,6 +1,7 @@
 import mimetypes
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ router = APIRouter(prefix="/files", tags=["files"])
 @router.get("/images/{image_id}")
 def get_image_file(
     image_id: int,
+    variant: Literal["proc", "orig"] = Query(default="proc"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> FileResponse:
@@ -29,8 +31,9 @@ def get_image_file(
     if current_user.role != "admin" and submission.uploader_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该原图")
 
+    rel_path = img.proc_file_path if variant == "proc" else img.orig_file_path
     upload_root = settings.resolved_upload_dir
-    full_path = (upload_root / img.file_path).resolve()
+    full_path = (upload_root / rel_path).resolve()
     if not full_path.is_relative_to(upload_root) or not full_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片文件不存在")
 
