@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
-  Check,
+  Download,
   ImageOff,
   Loader2,
   Maximize2,
@@ -9,38 +9,42 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Sparkles,
   X,
 } from 'lucide-react'
-import { fetchAuthenticatedBlobUrl } from '../../api/client'
 import { filesApi } from '../../api/endpoints'
 import type { SubmissionImage, WorkRecord } from '../../api/types'
-import type { ClientValidationSummary } from '../../api/validation'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 
-interface ImageViewerProps {
+export interface ImageViewerProps {
   images: SubmissionImage[]
   activeImageId: number | null
   onSelectImage: (imageId: number) => void
-  records: WorkRecord[]
-  validation: ClientValidationSummary
+  records?: WorkRecord[]
   editable: boolean
   onAddFiles?: (files: File[]) => void
   onDeleteImage?: (imageId: number) => Promise<void> | void
+  onReprocessImage?: (imageId: number) => Promise<void> | void
+  reprocessingImageId?: number | null
+}
+
+function imageCacheSignature(img: SubmissionImage): string {
+  return `${img.id}:${img.ocr_status}:${img.preprocess_meta?.applied_extra_rotate_cw ?? 0}:${img.prompt_version ?? ''}`
 }
 
 function useAuthenticatedImages(images: SubmissionImage[]) {
   const [urlMap, setUrlMap] = useState<Record<number, string>>({})
   const [errorMap, setErrorMap] = useState<Record<number, boolean>>({})
   const [retryToken, setRetryToken] = useState<Record<number, number>>({})
-  const cacheRef = useRef<Map<number, string>>(new Map())
+  const cacheRef = useRef<Map<number, { url: string; sig: string }>>(new Map())
 
   useEffect(() => {
     const activeIds = new Set(images.map((i) => i.id))
     // Revoke removed images
-    for (const [id, blobUrl] of cacheRef.current.entries()) {
+    for (const [id, entry] of cacheRef.current.entries()) {
       if (!activeIds.has(id)) {
-        URL.revokeObjectURL(blobUrl)
+        URL.revokeObjectURL(entry.url)
         cacheRef.current.delete(id)
         setUrlMap((prev) => {
           const next = { ...prev }
@@ -53,15 +57,23 @@ function useAuthenticatedImages(images: SubmissionImage[]) {
     const controllers: AbortController[] = []
     images.forEach((img) => {
       if (img.local_preview_url) return
-      if (cacheRef.current.has(img.id)) return
       if (img.id < 0) return // optimistic placeholder
+
+      const sig = `${imageCacheSignature(img)}#${retryToken[img.id] ?? 0}`
+      const cached = cacheRef.current.get(img.id)
+      if (cached && cached.sig === sig) return
 
       const ctrl = new AbortController()
       controllers.push(ctrl)
       setErrorMap((prev) => ({ ...prev, [img.id]: false }))
-      fetchAuthenticatedBlobUrl(filesApi.imageUrl(img.id), ctrl.signal)
+      filesApi
+        .fetchImageBlobUrl(img.id, 'proc', ctrl.signal)
         .then((blobUrl) => {
-          cacheRef.current.set(img.id, blobUrl)
+          const prevEntry = cacheRef.current.get(img.id)
+          if (prevEntry && prevEntry.url !== blobUrl) {
+            URL.revokeObjectURL(prevEntry.url)
+          }
+          cacheRef.current.set(img.id, { url: blobUrl, sig })
           setUrlMap((prev) => ({ ...prev, [img.id]: blobUrl }))
         })
         .catch((err) => {
@@ -78,8 +90,8 @@ function useAuthenticatedImages(images: SubmissionImage[]) {
   useEffect(() => {
     const cache = cacheRef.current
     return () => {
-      for (const blobUrl of cache.values()) {
-        URL.revokeObjectURL(blobUrl)
+      for (const entry of cache.values()) {
+        URL.revokeObjectURL(entry.url)
       }
       cache.clear()
     }
@@ -88,7 +100,7 @@ function useAuthenticatedImages(images: SubmissionImage[]) {
   const retry = useCallback((imageId: number) => {
     const existing = cacheRef.current.get(imageId)
     if (existing) {
-      URL.revokeObjectURL(existing)
+      URL.revokeObjectURL(existing.url)
       cacheRef.current.delete(imageId)
     }
     setUrlMap((prev) => {
@@ -107,11 +119,12 @@ export function ImageViewer({
   images,
   activeImageId,
   onSelectImage,
-  records,
-  validation,
+  records = [],
   editable,
   onAddFiles,
   onDeleteImage,
+  onReprocessImage,
+  reprocessingImageId = null,
 }: ImageViewerProps) {
   const { urlMap, errorMap, retry } = useAuthenticatedImages(images)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -126,10 +139,17 @@ export function ImageViewer({
 
   const [deleteTarget, setDeleteTarget] = useState<SubmissionImage | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [downloadingOrig, setDownloadingOrig] = useState(false)
 
   const activeImage = images.find((i) => i.id === activeImageId) || images[0] || null
   const activeSrc = activeImage ? activeImage.local_preview_url || urlMap[activeImage.id] : undefined
   const activeError = activeImage ? Boolean(errorMap[activeImage.id]) && !activeImage.local_preview_url : false
+  const isActiveProcessing = Boolean(
+    activeImage &&
+      (activeImage.ocr_status === 'pending' ||
+        activeImage.ocr_status === 'processing' ||
+        reprocessingImageId === activeImage.id),
+  )
 
   // Reset transform on image switch
   useEffect(() => {
@@ -175,52 +195,47 @@ export function ImageViewer({
     }
   }, [panning])
 
-  const getThumbBadge = (img: SubmissionImage) => {
-    if (img.ocr_status === 'pending') {
+  const handleDownloadOriginal = async () => {
+    if (!activeImage || activeImage.id < 0 || downloadingOrig) return
+    setDownloadingOrig(true)
+    try {
+      const blobUrl = await filesApi.fetchImageBlobUrl(activeImage.id, 'orig')
+      const a = document.createElement('a')
+      a.href = blobUrl
+      a.download = activeImage.original_filename || `sheet_${activeImage.id}`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+    } catch (err) {
+      console.error('Failed to download original image', err)
+    } finally {
+      setDownloadingOrig(false)
+    }
+  }
+
+  const getThumbStatusDot = (img: SubmissionImage) => {
+    const busy =
+      img.ocr_status === 'pending' || img.ocr_status === 'processing' || reprocessingImageId === img.id
+    if (busy) {
+      return <Loader2 className="h-3 w-3 shrink-0 animate-spin text-blue-500" aria-label="识别中" />
+    }
+    if (img.ocr_status === 'failed' || img.triage_status === 'red') {
       return (
-        <span className="flex h-4 w-4 items-center justify-center rounded-full bg-blue-600 text-white shadow-xs">
-          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-        </span>
+        <span
+          className="h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500 ring-1 ring-white"
+          title={img.ocr_status === 'failed' ? '识别失败' : '存在阻断错误'}
+        />
       )
     }
-    if (img.ocr_status === 'failed') {
+    if (img.triage_status === 'green') {
       return (
-        <span className="flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[10px] font-bold text-white shadow-xs">
-          !
-        </span>
+        <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500 ring-1 ring-white" title="全部绿灯" />
       )
     }
-    const imgRecords = records.filter((r) => r.image_id === img.id)
-    let hasError = false
-    let hasWarning = false
-    let verified = 0
-    for (const r of imgRecords) {
-      const iss = validation.record_issues[r.client_key]
-      if (iss?.errors.length) hasError = true
-      if (iss?.warnings.length) hasWarning = true
-      if (r.is_verified) verified++
-    }
-    if (hasError) {
-      return <span className="h-2.5 w-2.5 rounded-full bg-rose-600 ring-2 ring-white" title="存在校验错误" />
-    }
-    if (imgRecords.length > 0 && verified === imgRecords.length) {
-      return (
-        <span className="flex h-4 w-4 items-center justify-center rounded-full bg-emerald-600 text-white shadow-xs" title="本图全部已核对">
-          <Check className="h-2.5 w-2.5 stroke-[3]" />
-        </span>
-      )
-    }
-    if (hasWarning) {
-      return <span className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-white" title="存在软提醒" />
-    }
-    if (imgRecords.length > 0) {
-      return (
-        <span className="rounded bg-slate-900/75 px-1 py-0.2 text-[9px] font-medium text-white tabular-nums">
-          {verified}/{imgRecords.length}
-        </span>
-      )
-    }
-    return null
+    return (
+      <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-400 ring-1 ring-white" title="存在待确认提醒" />
+    )
   }
 
   const deleteTargetRecordCount = deleteTarget
@@ -245,42 +260,52 @@ export function ImageViewer({
         {images.map((img, idx) => {
           const isActive = activeImage?.id === img.id
           const src = img.local_preview_url || urlMap[img.id]
+          const label = img.sheet_no?.trim() || img.original_filename
+          const busy =
+            img.ocr_status === 'pending' || img.ocr_status === 'processing' || reprocessingImageId === img.id
           return (
             <div
               key={img.id}
               onClick={() => onSelectImage(img.id)}
-              title={`图 ${idx + 1}: ${img.original_filename}`}
-              className={`group relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border-2 bg-slate-100 transition-all cursor-pointer ${
+              title={`图 ${idx + 1}: ${label} (${img.original_filename})`}
+              className={`group relative flex h-16 w-20 shrink-0 flex-col overflow-hidden rounded-lg border-2 bg-slate-100 transition-all cursor-pointer ${
                 isActive ? 'border-blue-600 ring-2 ring-blue-500/20' : 'border-slate-200 hover:border-slate-400'
               }`}
             >
-              {src ? (
-                <img src={src} alt={img.original_filename} className="h-full w-full object-cover" draggable={false} />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-slate-400">
-                  {errorMap[img.id] ? <ImageOff className="h-4 w-4" /> : <Loader2 className="h-4 w-4 animate-spin" />}
-                </div>
-              )}
+              <div className="relative flex-1 min-h-0 w-full overflow-hidden">
+                {src ? (
+                  <img src={src} alt={label} className="h-full w-full object-cover" draggable={false} />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-slate-400">
+                    {errorMap[img.id] ? <ImageOff className="h-4 w-4" /> : <Loader2 className="h-4 w-4 animate-spin" />}
+                  </div>
+                )}
 
-              <span className="absolute top-0.5 left-0.5 rounded bg-slate-900/60 px-1 text-[10px] font-medium text-white tabular-nums">
-                {idx + 1}
-              </span>
+                <span className="absolute top-0.5 left-0.5 rounded bg-slate-900/60 px-1 text-[9px] font-medium text-white tabular-nums">
+                  {idx + 1}
+                </span>
 
-              <div className="absolute right-0.5 bottom-0.5">{getThumbBadge(img)}</div>
+                {editable && img.id > 0 && !busy && onDeleteImage && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setDeleteTarget(img)
+                    }}
+                    title="删除原图"
+                    className="absolute top-0.5 right-0.5 hidden h-4 w-4 items-center justify-center rounded-full bg-slate-900/75 text-white hover:bg-rose-600 group-hover:flex cursor-pointer"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </div>
 
-              {editable && img.id > 0 && img.ocr_status !== 'pending' && onDeleteImage && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setDeleteTarget(img)
-                  }}
-                  title="删除原图"
-                  className="absolute top-0.5 right-0.5 hidden h-4.5 w-4.5 items-center justify-center rounded-full bg-slate-900/75 text-white hover:bg-rose-600 group-hover:flex cursor-pointer"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
+              <div className="flex h-5 shrink-0 items-center gap-1 border-t border-slate-200/80 bg-white px-1">
+                {getThumbStatusDot(img)}
+                <span className="min-w-0 flex-1 truncate text-[10px] font-medium text-slate-700 tabular-nums">
+                  {label}
+                </span>
+              </div>
             </div>
           )
         })}
@@ -302,7 +327,7 @@ export function ImageViewer({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="flex h-14 w-14 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-[11px] font-medium text-slate-500 transition-colors hover:border-blue-500 hover:bg-blue-50 hover:text-blue-600 cursor-pointer"
+              className="flex h-16 w-16 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-[11px] font-medium text-slate-500 transition-colors hover:border-blue-500 hover:bg-blue-50 hover:text-blue-600 cursor-pointer"
             >
               <Plus className="h-4 w-4" />
               <span>添加</span>
@@ -328,7 +353,7 @@ export function ImageViewer({
         ) : activeError ? (
           <div className="flex flex-col items-center gap-2.5 rounded-xl bg-white/90 px-6 py-5 text-slate-600 shadow-sm">
             <AlertCircle className="h-6 w-6 text-rose-500" />
-            <p className="text-sm font-medium">原图加载失败</p>
+            <p className="text-sm font-medium">工作图加载失败</p>
             <Button size="xs" variant="outline" onClick={() => retry(activeImage.id)}>
               <RefreshCw className="h-3.5 w-3.5" />
               重新加载
@@ -337,7 +362,7 @@ export function ImageViewer({
         ) : !activeSrc ? (
           <div className="flex items-center gap-2 text-sm text-slate-600">
             <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-            <span>正在加载原图...</span>
+            <span>正在加载工作图...</span>
           </div>
         ) : (
           <div
@@ -349,7 +374,7 @@ export function ImageViewer({
           >
             <img
               src={activeSrc}
-              alt={activeImage.original_filename}
+              alt={activeImage.sheet_no || activeImage.original_filename}
               draggable={false}
               className={`rounded-xs bg-white shadow-md ${
                 fitMode ? 'max-h-[calc(100vh-220px)] max-w-full object-contain' : 'max-w-none'
@@ -360,8 +385,11 @@ export function ImageViewer({
 
         {/* Active filename pill top-left */}
         {activeImage && (
-          <div className="pointer-events-none absolute top-2.5 left-3 max-w-[70%] truncate rounded-md bg-slate-900/55 px-2 py-0.5 text-[11px] text-white backdrop-blur-xs">
-            {activeImage.original_filename}
+          <div className="pointer-events-none absolute top-2.5 left-3 flex max-w-[72%] items-center gap-1.5 rounded-md bg-slate-900/60 px-2 py-0.5 text-[11px] text-white backdrop-blur-xs">
+            {activeImage.sheet_no && (
+              <span className="font-semibold tabular-nums">No.{activeImage.sheet_no}</span>
+            )}
+            <span className="truncate opacity-85">{activeImage.original_filename}</span>
           </div>
         )}
 
@@ -369,7 +397,7 @@ export function ImageViewer({
         {activeImage && activeSrc && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-slate-200 bg-white/90 px-2 py-1 text-slate-700 shadow-sm backdrop-blur-sm"
+            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-slate-200 bg-white/95 px-2 py-1 text-slate-700 shadow-sm backdrop-blur-sm"
           >
             <button
               type="button"
@@ -428,6 +456,42 @@ export function ImageViewer({
             >
               1:1
             </button>
+
+            {activeImage.id > 0 && (
+              <>
+                <div className="mx-1 h-3.5 w-px bg-slate-200" />
+                {editable && onReprocessImage && (
+                  <button
+                    type="button"
+                    disabled={isActiveProcessing}
+                    onClick={() => onReprocessImage(activeImage.id)}
+                    title="使用最新规则与主数据重新识别此单"
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:text-slate-400 cursor-pointer whitespace-nowrap"
+                  >
+                    {isActiveProcessing ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    <span>重新识别</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={downloadingOrig}
+                  onClick={handleDownloadOriginal}
+                  title="下载原始未压缩上传图"
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:text-slate-400 cursor-pointer whitespace-nowrap"
+                >
+                  {downloadingOrig ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Download className="h-3 w-3" />
+                  )}
+                  <span>下载原图</span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
