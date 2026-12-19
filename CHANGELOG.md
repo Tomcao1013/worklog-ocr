@@ -2,6 +2,31 @@
 
 本项目的所有重要变更均记录于此文件。
 
+## [0.2.0] - 2026-12-19
+
+完成 **四层混合手写计件工资 OCR 系统（Stage A + B + C）** 升级，覆盖 L1 无损感预处理、L2 模块化 Skills 与 DeepSeek V4.1 Flash 结构化抽取、L3 确定性主数据仲裁与三方算术对账引擎、L4 HITL 对账工作台、主数据管理与 3-Sheet Excel 导出，以及离线 Golden Set 评测体系。
+
+### 新增 — Stage A：L1 预处理、L2 模块化 Skills 与视觉抽取升级
+- **L1 图像预处理（`backend/app/services/ocr/preprocess.py`）**：新增 Pillow EXIF 方向矫正（`exif_transpose`）、长边上限缩放（`OCR_IMAGE_MAX_EDGE=2560`）与 `4:4:4`（`subsampling=0`）高质量 JPEG 编码，保护手写数字与细笔画。
+- **L2 模块化 Prompt Skills（`backend/app/services/ocr/skills/`）**：拆分计件单据抽取规则、主数据词汇提示注入与结构化 Schema 定义，支持按场景组合复用。
+- **DeepSeek V4.1 Flash 兼容抽取（`backend/app/services/ocr/vision_api.py`）**：新增 `OCR_STRUCTURED_MODE`（`auto | json_schema | json_object` 自动降级）、`OCR_MAX_RETRIES` 重试与 `OCR_DEFAULT_UNIT` 兜底单位配置，支持表头、明细行与表尾合计全量结构化输出。
+- **Mock 与测试升级**：扩展 `MockOCRProvider` 输出完整的表头/明细/表尾对账测试样例。
+
+### 新增 — Stage B：L3 确定性仲裁、三方算术对账引擎与主数据
+- **主数据模型与默认种子（`backend/app/models/`、`backend/app/core/seed.py`）**：新增员工花名册、工价库、规格词表与别名表，并在启动时幂等初始化默认主数据种子。
+- **L3 确定性仲裁与三方对账（`backend/app/services/reconcile.py`）**：实现别名归一化、工号/工价匹配以及「表头主单价 × 明细数量 ↔ 行小计 ↔ 表尾合计」三方算术对账，自动推断缺失数值并生成单据级与行级红/黄灯告警。
+- **主数据管理 API（`/api/admin/master-data`）**：支持员工花名册、工价库、规格词表与别名的增删改查以及 `.csv` / `.xlsx` 批量导入。
+- **3-Sheet `.xlsx` 导出（`backend/app/services/export_xlsx.py`）**：新增 `openpyxl` 工资工作簿导出，自动生成 `工资明细`、`按员工汇总`、`按品名与单价汇总` 三个工作表。
+
+### 新增 — Stage C：L4 HITL 对账工作台与离线 Golden Set 评测
+- **前端工作台与管理后台升级**：
+  - 财务核对工作台与管理员复验详情页支持展示单据表头/表尾三方对账状态、规格/工序/单价/金额字段编辑与告警定位。
+  - 新增管理员主数据管理页面（`/admin/master-data`），支持三类主数据维护与 `.csv`/`.xlsx` 批量导入。
+  - 管理员端新增 3-Sheet `.xlsx` 工资表导出入口。
+- **离线 Golden Set 评测（`backend/eval/`）**：新增 `run_eval.py` 评测脚本与黄金标注样例，支持 `--provider mock` 离线回归与 `--provider vision_api`（配合本地 `backend/eval/images/`）真实模型准确率评估。
+
+---
+
 ## [0.1.0] - 2026-12-17
 
 完成 **Worklog OCR MVP** 前后端全栈实现，打通「图片上传 → OCR 识别 → 基础校验与人工核对 → 提交入库 → 管理员对照原图复验 → 通过导出 / 退回修改」完整闭环。
