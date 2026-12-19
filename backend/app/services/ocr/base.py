@@ -3,7 +3,10 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from app.services.ocr.schema import RawSheetExtraction
 
+
+# Temporary compatibility export until Task 4 updates mock.py, vision_api.py, and __init__.py.
 class OCRRecord(BaseModel):
     staff_name: str
     staff_code: str
@@ -17,5 +20,7 @@ class OCRProvider(ABC):
     name: str
 
     @abstractmethod
-    async def extract(self, image_path: Path) -> tuple[list[OCRRecord], dict]:
-        """Extract structured work records and raw response payload from an image."""
+    async def extract(
+        self, image_path: Path, vocab_terms: list[str] | None = None
+    ) -> tuple[RawSheetExtraction, dict]:
+        """Extract three-tier raw sheet data and raw payload from an upright processed image."""
