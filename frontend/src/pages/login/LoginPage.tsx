@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
-import { AlertCircle, Eye, EyeOff, FileScan } from 'lucide-react'
+import { AlertCircle, Eye, EyeOff } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { Button } from '../../components/ui/Button'
 import { useAuth } from '../../stores/auth'
@@ -50,14 +50,8 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-      <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-8 shadow-sm">
-        <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-blue-600 text-white shadow-xs">
-            <FileScan className="h-6 w-6" />
-          </div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-900">Worklog OCR</h1>
-          <p className="mt-1 text-xs text-slate-500">工作量单据识别与核对系统</p>
-        </div>
+      <div className="w-full max-w-sm rounded-lg border border-slate-200 bg-white p-8">
+        <h1 className="mb-6 text-center text-lg font-semibold tracking-tight text-slate-900">工单核对</h1>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {error && (
@@ -79,7 +73,7 @@ export function LoginPage() {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="请输入登录账号"
-              className="h-9 w-full rounded-lg border border-slate-300 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
             />
           </div>
 
@@ -95,13 +89,13 @@ export function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="请输入密码"
-                className="h-9 w-full rounded-lg border border-slate-300 pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                className="h-9 w-full rounded-md border border-slate-300 pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500"
               />
               <button
                 type="button"
                 onClick={() => setShowPassword((v) => !v)}
                 aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>

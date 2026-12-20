@@ -4,7 +4,7 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 EXIF_ORIENTATION_TAG = 274
-LOW_RES_SHORT_EDGE = 800
+LOW_RES_SHORT_EDGE = 900
 VALID_ROTATIONS = {0, 90, 180, 270}
 
 
@@ -23,6 +23,7 @@ def preprocess_image(
     proc_path: Path,
     max_edge: int = 2560,
     extra_rotate_cw: int = 0,
+    low_res_short_edge: int = 900,
 ) -> PreprocessResult:
     if extra_rotate_cw not in VALID_ROTATIONS:
         raise ValueError(f"Unsupported extra_rotate_cw: {extra_rotate_cw}")
@@ -60,5 +61,5 @@ def preprocess_image(
         proc_height=proc_h,
         exif_orientation=int(exif_orientation) if exif_orientation is not None else None,
         applied_extra_rotate_cw=extra_rotate_cw,
-        low_resolution=min(proc_w, proc_h) < LOW_RES_SHORT_EDGE,
+        low_resolution=min(proc_w, proc_h) < low_res_short_edge,
     )

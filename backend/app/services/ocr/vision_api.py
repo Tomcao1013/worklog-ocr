@@ -2,26 +2,33 @@ import base64
 import json
 import mimetypes
 import re
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from app.core.config import settings
+from app.core.config import Settings
 from app.services.ocr.base import OCRProvider
 from app.services.ocr.prompt_builder import build_extraction_prompt
 from app.services.ocr.schema import RawSheetExtraction, parse_raw_sheet_extraction
+from app.services.settings_service import EffectiveConfig, SettingsService
 
-_fallback_to_json_object: bool = False
+_fallback_to_json_object_keys: set[tuple[str, str, str]] = set()
 
 _REPAIR_MESSAGE = (
     "上一次输出不是合法 JSON。请仅输出单个合法的 JSON 对象，不要包含解释或多余字符。"
 )
 
 
+def clear_structured_mode_cache() -> None:
+    """Clear the process-level json_schema -> json_object fallback cache."""
+    _fallback_to_json_object_keys.clear()
+
+
 def reset_structured_mode_cache() -> None:
     """Reset the process-level json_schema -> json_object fallback cache."""
-    global _fallback_to_json_object
-    _fallback_to_json_object = False
+    clear_structured_mode_cache()
 
 
 def _extract_json_payload(content: str) -> dict:
@@ -55,23 +62,66 @@ def _is_schema_unsupported_error(resp: httpx.Response) -> bool:
     return "response_format" in body_lower or "json_schema" in body_lower
 
 
+def _cfg_attr(config: EffectiveConfig | Settings, lower_name: str, upper_name: str, default: Any) -> Any:
+    val = getattr(config, lower_name, None)
+    if val is None:
+        val = getattr(config, upper_name, default)
+    return default if val is None else val
+
+
 class VisionAPIOCRProvider(OCRProvider):
     name = "vision_api"
+
+    def __init__(self, config: EffectiveConfig | Settings | None = None) -> None:
+        resolved = config if config is not None else SettingsService.from_env_only()
+        self.config = resolved
+        self.api_base_url: str = str(
+            _cfg_attr(resolved, "ocr_api_base_url", "OCR_API_BASE_URL", "https://api.openai.com/v1")
+        ).strip()
+        self.api_key: str = str(_cfg_attr(resolved, "ocr_api_key", "OCR_API_KEY", ""))
+        self.model: str = str(_cfg_attr(resolved, "ocr_model", "OCR_MODEL", "gpt-4o-mini")).strip()
+        self.timeout_seconds: int = int(
+            _cfg_attr(resolved, "ocr_timeout_seconds", "OCR_TIMEOUT_SECONDS", 60)
+        )
+        self.structured_mode: str = str(
+            _cfg_attr(resolved, "ocr_structured_mode", "OCR_STRUCTURED_MODE", "auto")
+        ).strip()
+        self.max_retries: int = max(
+            0, int(_cfg_attr(resolved, "ocr_max_retries", "OCR_MAX_RETRIES", 1))
+        )
+        self.last_usage: dict[str, int | None] = {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+        }
+        self.last_retry_count: int = 0
+
+    def _record_usage(self, response: Any) -> None:
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens"):
+            value = usage.get(key)
+            if isinstance(value, int):
+                self.last_usage[key] = (self.last_usage[key] or 0) + value
 
     async def extract(
         self, image_path: Path, vocab_terms: list[str] | None = None
     ) -> tuple[RawSheetExtraction, dict]:
-        global _fallback_to_json_object
+        self.last_usage = {"prompt_tokens": None, "completion_tokens": None}
+        self.last_retry_count = 0
 
-        if not settings.OCR_API_KEY:
-            raise RuntimeError("未配置 OCR_API_KEY，无法调用 vision_api 识别引擎")
+        if not self.api_key:
+            raise RuntimeError("未配置 OCR API Key")
 
-        configured_mode = (settings.OCR_STRUCTURED_MODE or "auto").strip().lower()
+        configured_mode = (self.structured_mode or "auto").strip().lower()
         if configured_mode not in {"auto", "json_schema", "json_object"}:
-            raise ValueError(f"Unsupported OCR_STRUCTURED_MODE: {settings.OCR_STRUCTURED_MODE}")
+            raise ValueError(f"Unsupported OCR_STRUCTURED_MODE: {self.structured_mode}")
+
+        base_url_norm = self.api_base_url.rstrip("/")
+        cache_key = (base_url_norm, self.model, configured_mode)
 
         if configured_mode == "json_object" or (
-            configured_mode == "auto" and _fallback_to_json_object
+            configured_mode == "auto" and cache_key in _fallback_to_json_object_keys
         ):
             mode = "json_object"
         else:
@@ -84,13 +134,13 @@ class VisionAPIOCRProvider(OCRProvider):
         b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
         data_url = f"data:{mime_type};base64,{b64}"
 
-        url = f"{settings.OCR_API_BASE_URL.rstrip('/')}/chat/completions"
+        url = f"{base_url_norm}/chat/completions"
         headers = {
-            "Authorization": f"Bearer {settings.OCR_API_KEY}",
+            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         terms = vocab_terms or []
-        max_retries = max(0, int(settings.OCR_MAX_RETRIES))
+        max_retries = self.max_retries
 
         built = build_extraction_prompt(terms, include_schema_hint=(mode == "json_object"))
         messages: list[dict] = [
@@ -104,27 +154,35 @@ class VisionAPIOCRProvider(OCRProvider):
             },
         ]
 
-        fallback_attempted = False
+        attempts = 0
         repair_attempts = 0
 
-        async with httpx.AsyncClient(timeout=settings.OCR_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             while True:
                 body = {
-                    "model": settings.OCR_MODEL,
+                    "model": self.model,
                     "temperature": 0,
                     "response_format": _build_response_format(mode),
                     "messages": messages,
                 }
+                # Count each extra request even if the transport fails before a response.
+                self.last_retry_count = attempts
+                attempts += 1
                 resp = await client.post(url, headers=headers, json=body)
 
-                if (
-                    configured_mode == "auto"
-                    and mode == "json_schema"
-                    and not fallback_attempted
-                    and _is_schema_unsupported_error(resp)
-                ):
-                    _fallback_to_json_object = True
-                    fallback_attempted = True
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError:
+                    # Error responses can include billable usage, even on schema fallback.
+                    with suppress(ValueError):
+                        self._record_usage(resp.json())
+                    if not (
+                        configured_mode == "auto"
+                        and mode == "json_schema"
+                        and _is_schema_unsupported_error(resp)
+                    ):
+                        raise
+                    _fallback_to_json_object_keys.add(cache_key)
                     mode = "json_object"
                     built = build_extraction_prompt(terms, include_schema_hint=True)
                     messages = [
@@ -139,8 +197,8 @@ class VisionAPIOCRProvider(OCRProvider):
                     ]
                     continue
 
-                resp.raise_for_status()
                 raw_response = resp.json()
+                self._record_usage(raw_response)
                 content = raw_response["choices"][0]["message"]["content"]
 
                 try:
@@ -159,8 +217,10 @@ class VisionAPIOCRProvider(OCRProvider):
                 extracted = parse_raw_sheet_extraction(parsed)
                 return extracted, {
                     "provider": self.name,
-                    "model": settings.OCR_MODEL,
+                    "model": self.model,
                     "prompt_version": built.prompt_version,
                     "structured_mode_used": mode,
+                    "usage": dict(self.last_usage),
+                    "retry_count": self.last_retry_count,
                     "raw": raw_response,
                 }

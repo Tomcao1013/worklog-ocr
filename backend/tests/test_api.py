@@ -357,7 +357,10 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
     assert xlsx_single.status_code == 200
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_single.content))
     assert wb.sheetnames == ["工资明细", "按员工汇总", "按品名与单价汇总"]
-    assert wb["工资明细"].max_row == 28  # 1 header + 27 rows
+    ws_detail = wb["工资明细"]
+    # 1 header + 27 detail rows + category subtotal rows + 1 grand total row
+    assert ws_detail.max_row > 28
+    assert ws_detail.cell(ws_detail.max_row, 6).value == "【总计】（共27条）"
 
     csv_single = client.get(
         f"/api/admin/submissions/{sub_id}/export",

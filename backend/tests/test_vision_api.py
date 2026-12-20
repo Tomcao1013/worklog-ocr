@@ -43,7 +43,10 @@ def test_vision_api_falls_back_from_json_schema_to_json_object_and_caches(tmp_pa
         if body["response_format"]["type"] == "json_schema":
             return httpx.Response(
                 400,
-                json={"error": {"message": "response_format json_schema is not supported"}},
+                json={
+                    "error": {"message": "response_format json_schema is not supported"},
+                    "usage": {"prompt_tokens": 5},
+                },
                 request=req,
             )
         payload = {
@@ -61,7 +64,10 @@ def test_vision_api_falls_back_from_json_schema_to_json_object_and_caches(tmp_pa
         }
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            json={
+                "choices": [{"message": {"content": json.dumps(payload)}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 0},
+            },
             request=req,
         )
 
@@ -82,11 +88,15 @@ def test_vision_api_falls_back_from_json_schema_to_json_object_and_caches(tmp_pa
     assert meta["provider"] == "vision_api"
     assert meta["model"] == "deepseek-v4.1-flash"
     assert meta["structured_mode_used"] == "json_object"
+    assert meta["retry_count"] == provider.last_retry_count == 1
+    assert meta["usage"] == {"prompt_tokens": 25, "completion_tokens": 0}
     assert meta["prompt_version"].startswith("skills-v1-")
     assert "raw" in meta
 
     # Second call should use cached fallback and NOT send json_schema again.
-    asyncio.run(provider.extract(img, vocab_terms=["全绒"]))
+    _, cached = asyncio.run(provider.extract(img, vocab_terms=["全绒"]))
+    assert cached["retry_count"] == provider.last_retry_count == 0
+    assert cached["usage"] == {"prompt_tokens": 20, "completion_tokens": 0}
     assert len(calls) == 3
     assert calls[2]["response_format"]["type"] == "json_object"
 
@@ -158,6 +168,7 @@ def test_vision_api_json_repair_retry_and_fenced_json(tmp_path, monkeypatch):
     assert len(calls) == 2
     assert extracted.sheet_no_raw == "No 0017305"
     assert meta["structured_mode_used"] == "json_object"
+    assert meta["retry_count"] == provider.last_retry_count == 1
     # Second request should carry a repair instruction after the bad output.
     last_msg = calls[1]["messages"][-1]
     assert last_msg["role"] == "user"
@@ -187,6 +198,75 @@ def test_vision_api_json_repair_exhausted_raises(tmp_path, monkeypatch):
     with pytest.raises(json.JSONDecodeError):
         asyncio.run(provider.extract(img))
     assert calls == 2  # initial attempt + 1 retry
+    assert provider.last_retry_count == 1
+
+
+@pytest.mark.parametrize(
+    ("error_usage", "expected"),
+    [
+        (None, {"prompt_tokens": 50, "completion_tokens": 10}),
+        ({"prompt_tokens": 25, "completion_tokens": 3}, {"prompt_tokens": 75, "completion_tokens": 13}),
+    ],
+)
+def test_http_error_after_repair_keeps_usage(tmp_path, monkeypatch, error_usage, expected):
+    _configure_vision(monkeypatch, structured_mode="json_object")
+    img = tmp_path / "sheet.jpg"
+    img.write_bytes(b"test")
+    invalid = httpx.Response(
+        200,
+        json={
+            "choices": [{"message": {"content": "{broken"}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        },
+    )
+    error = httpx.Response(500, json={"usage": error_usage}) if error_usage else httpx.Response(500)
+    responses = iter((invalid, error))
+
+    async def fake_post(self, url, **kwargs):
+        resp = next(responses)
+        resp.request = httpx.Request("POST", url)
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    provider = VisionAPIOCRProvider()
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(provider.extract(img))
+    assert provider.last_usage == expected
+    assert provider.last_retry_count == 1
+
+
+def test_timeout_after_schema_fallback_and_repair_keeps_both_retries(tmp_path, monkeypatch):
+    _configure_vision(monkeypatch, structured_mode="auto", max_retries=1)
+    img = tmp_path / "sheet.jpg"
+    img.write_bytes(b"test")
+    calls = []
+
+    async def fake_post(self, url, **kwargs):
+        calls.append(kwargs["json"]["response_format"]["type"])
+        if len(calls) == 1:
+            return httpx.Response(
+                422,
+                request=httpx.Request("POST", url),
+                json={"detail": "unsupported json_schema", "usage": {"prompt_tokens": 4}},
+            )
+        if len(calls) == 2:
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "choices": [{"message": {"content": "{broken"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                },
+            )
+        raise httpx.ReadTimeout("Timeout")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    provider = VisionAPIOCRProvider()
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(provider.extract(img))
+    assert calls == ["json_schema", "json_object", "json_object"]
+    assert provider.last_usage == {"prompt_tokens": 14, "completion_tokens": 2}
+    assert provider.last_retry_count == 2
 
 
 def test_vision_api_non_schema_400_raises_without_fallback(tmp_path, monkeypatch):

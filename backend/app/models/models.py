@@ -30,6 +30,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default="finance")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
@@ -41,6 +43,7 @@ class Submission(Base):
     work_date: Mapped[date] = mapped_column(Date, index=True, nullable=False)
     remark: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     status: Mapped[str] = mapped_column(String(24), index=True, nullable=False, default="draft")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     reviewer_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -64,6 +67,12 @@ class Submission(Base):
         cascade="all, delete-orphan",
         order_by="WorkRecord.row_index, WorkRecord.id",
     )
+    review_events: Mapped[list["SubmissionReviewEvent"]] = relationship(
+        "SubmissionReviewEvent",
+        back_populates="submission",
+        cascade="all, delete-orphan",
+        order_by="SubmissionReviewEvent.created_at, SubmissionReviewEvent.id",
+    )
 
 
 class SubmissionImage(Base):
@@ -81,6 +90,7 @@ class SubmissionImage(Base):
     prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     ocr_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     ocr_raw_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    config_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Sheet-level header fields
     sheet_no: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
     form_title: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -195,6 +205,9 @@ class PieceRate(Base):
 
 class SpecVocabulary(Base):
     __tablename__ = "spec_vocabularies"
+    __table_args__ = (
+        UniqueConstraint("vocab_type", "raw_pattern", name="uq_spec_vocab_type_pattern"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     vocab_type: Mapped[str] = mapped_column(String(24), index=True, nullable=False)  # hint_term | alias_rule
     category: Mapped[str] = mapped_column(
@@ -208,3 +221,73 @@ class SpecVocabulary(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
+
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_secret: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    encrypted_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class SubmissionReviewEvent(Base):
+    __tablename__ = "submission_review_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    submission_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("submissions.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(24), nullable=False)  # submit | approve | reject | reopen
+    from_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    to_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    annotations_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    submission: Mapped[Submission] = relationship("Submission", back_populates="review_events")
+    actor: Mapped[User] = relationship("User", foreign_keys=[actor_id])
+
+
+class SubmissionCounter(Base):
+    __tablename__ = "submission_counters"
+    date_key: Mapped[str] = mapped_column(String(8), primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    actor_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=True)
+    action: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    resource_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    diff_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False, default=utc_now)
+
+    actor: Mapped[User | None] = relationship("User", foreign_keys=[actor_id])
+
+
+class OcrCall(Base):
+    __tablename__ = "ocr_calls"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    image_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("submission_images.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), index=True, nullable=False)  # ok | failed
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False, default=utc_now)

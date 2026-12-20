@@ -1,24 +1,37 @@
 import { apiRequest, downloadAuthenticatedCsv, fetchAuthenticatedBlobUrl } from './client'
 import type {
+  AdminReviewPayload,
   AdminStats,
   AdminSubmissionListResponse,
+  AuditLogListResponse,
+  ChangePasswordPayload,
   Employee,
   EmployeeCreatePayload,
   EmployeeUpdatePayload,
   ExportFormat,
   FinanceSubmissionListResponse,
+  FinanceSummaryOut,
   LoginResponse,
   MasterDataImportResult,
+  MetricsOverviewOut,
+  OCRTestRequest,
+  OCRTestResponse,
+  PaginatedResponse,
   PieceRate,
   PieceRateCreatePayload,
   PieceRateUpdatePayload,
   ProcessType,
+  ReopenPayload,
+  SettingsResponse,
+  SettingsUpdateRequest,
   SpecVocabulary,
   SpecVocabularyCreatePayload,
   SpecVocabularyUpdatePayload,
   SubmissionDetail,
+  SubmissionNeighbors,
   SubmissionStatus,
   SubmissionUpdatePayload,
+  TriageStatus,
   User,
   UserCreatePayload,
   UserUpdatePayload,
@@ -51,11 +64,30 @@ export const authApi = {
       skipAuthRedirect: true,
     }),
   me: () => apiRequest<User>('/api/auth/me', { skipAuthRedirect: true }),
+  changePassword: (payload: ChangePasswordPayload) =>
+    apiRequest<LoginResponse>('/api/auth/change-password', {
+      method: 'POST',
+      body: payload,
+    }),
+}
+
+export interface FinanceListParams {
+  status?: SubmissionStatus | ''
+  keyword?: string
+  date_from?: string
+  date_to?: string
+  page?: number
+  page_size?: number
 }
 
 export const financeApi = {
-  listSubmissions: (params: { status?: SubmissionStatus | ''; page?: number; page_size?: number } = {}) =>
-    apiRequest<FinanceSubmissionListResponse>(`/api/finance/submissions${buildQuery(params)}`),
+  getSummary: (month: string) =>
+    apiRequest<FinanceSummaryOut>(`/api/finance/summary${buildQuery({ month })}`),
+
+  listSubmissions: (params: FinanceListParams = {}) =>
+    apiRequest<FinanceSubmissionListResponse>(
+      `/api/finance/submissions${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+    ),
 
   createSubmission: (payload: { work_date?: string; remark?: string }) =>
     apiRequest<SubmissionDetail>('/api/finance/submissions', {
@@ -96,14 +128,37 @@ export const financeApi = {
     apiRequest<SubmissionDetail>(`/api/finance/submissions/${submissionId}/submit`, {
       method: 'POST',
     }),
+
+  exportSubmission: (submissionId: number, format: ExportFormat = 'xlsx', fallbackName?: string) =>
+    downloadAuthenticatedCsv(
+      `/api/finance/submissions/${submissionId}/export${buildQuery({ format })}`,
+      `${fallbackName || `submission_${submissionId}`}.${format}`,
+    ),
 }
 
 export interface AdminFilterParams {
+  date_field?: 'work_date' | 'submitted_at'
   status?: string
   uploader_id?: number | string
   date_from?: string
   date_to?: string
   keyword?: string
+  sort?: string
+  order?: 'asc' | 'desc'
+  triage?: TriageStatus | ''
+  has_ocr_failed?: boolean
+  low_confidence_only?: boolean
+  page?: number
+  page_size?: number
+}
+
+export interface AuditLogFilterParams {
+  action?: string
+  actor_id?: number | string
+  resource_type?: string
+  date_from?: string
+  date_to?: string
+  tz_offset_minutes?: number
   page?: number
   page_size?: number
 }
@@ -111,30 +166,75 @@ export interface AdminFilterParams {
 export const adminApi = {
   getStats: () => apiRequest<AdminStats>('/api/admin/stats'),
 
+  getMetricsOverview: (range: MetricsOverviewOut['range'] = '7d') =>
+    apiRequest<MetricsOverviewOut>(`/api/admin/metrics/overview${buildQuery({ range })}`),
+
   listSubmissions: (params: AdminFilterParams = {}) =>
     apiRequest<AdminSubmissionListResponse>(
-      `/api/admin/submissions${buildQuery(params as Record<string, string | number | undefined>)}`,
+      `/api/admin/submissions${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
     ),
 
   getSubmission: (submissionId: number) =>
     apiRequest<SubmissionDetail>(`/api/admin/submissions/${submissionId}`),
 
-  reviewSubmission: (submissionId: number, action: 'approve' | 'reject', review_comment?: string) =>
-    apiRequest<SubmissionDetail>(`/api/admin/submissions/${submissionId}/review`, {
+  getNeighbors: (submissionId: number, params: Omit<AdminFilterParams, 'page' | 'page_size'> = {}) =>
+    apiRequest<SubmissionNeighbors>(
+      `/api/admin/submissions/${submissionId}/neighbors${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+    ),
+
+  reviewSubmission: (
+    submissionId: number,
+    payloadOrAction: AdminReviewPayload | 'approve' | 'reject',
+    review_comment?: string,
+  ) => {
+    const body: AdminReviewPayload =
+      typeof payloadOrAction === 'string'
+        ? { action: payloadOrAction, review_comment }
+        : payloadOrAction
+    return apiRequest<SubmissionDetail>(`/api/admin/submissions/${submissionId}/review`, {
       method: 'POST',
-      body: { action, review_comment },
+      body,
+    })
+  },
+
+  reopenSubmission: (submissionId: number, payload: ReopenPayload) =>
+    apiRequest<SubmissionDetail>(`/api/admin/submissions/${submissionId}/reopen`, {
+      method: 'POST',
+      body: payload,
     }),
 
-  exportSingle: (submissionId: number, format: ExportFormat = 'xlsx', fallbackName?: string) =>
+  reprocessImage: (submissionId: number, imageId: number) =>
+    apiRequest<SubmissionDetail>(
+      `/api/admin/submissions/${submissionId}/images/${imageId}/reprocess`,
+      { method: 'POST' },
+    ),
+
+  exportSingle: (
+    submissionId: number,
+    format: ExportFormat = 'xlsx',
+    fallbackName?: string,
+    include_non_approved = false,
+  ) =>
     downloadAuthenticatedCsv(
-      `/api/admin/submissions/${submissionId}/export${buildQuery({ format })}`,
+      `/api/admin/submissions/${submissionId}/export${buildQuery({
+        format,
+        include_non_approved: include_non_approved || undefined,
+      })}`,
       `${fallbackName || `submission_${submissionId}`}.${format}`,
     ),
 
-  exportFiltered: (params: AdminFilterParams = {}, format: ExportFormat = 'xlsx') => {
+  exportFiltered: (
+    params: AdminFilterParams = {},
+    format: ExportFormat = 'xlsx',
+    include_non_approved = false,
+  ) => {
     const { page: _p, page_size: _ps, ...rest } = params
     return downloadAuthenticatedCsv(
-      `/api/admin/export${buildQuery({ ...rest, format } as Record<string, string | number | undefined>)}`,
+      `/api/admin/export${buildQuery({
+        ...rest,
+        format,
+        include_non_approved: include_non_approved || undefined,
+      } as Record<string, string | number | boolean | undefined | null>)}`,
       `worklog_export.${format}`,
     )
   },
@@ -152,12 +252,49 @@ export const adminApi = {
       method: 'PATCH',
       body: payload,
     }),
+
+  getSettings: () => apiRequest<SettingsResponse>('/api/admin/settings'),
+
+  updateSettings: (payload: SettingsUpdateRequest) =>
+    apiRequest<SettingsResponse>('/api/admin/settings', {
+      method: 'PUT',
+      body: payload,
+    }),
+
+  testOcrSettings: (payload: OCRTestRequest = {}) =>
+    apiRequest<OCRTestResponse>('/api/admin/settings/ocr/test', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  listAuditLogs: (params: AuditLogFilterParams = {}) =>
+    apiRequest<AuditLogListResponse>(
+      `/api/admin/audit-logs${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+    ),
+}
+
+export interface MasterDataDeleteResponse {
+  ok: boolean
+  action: 'disabled' | 'deleted'
 }
 
 export const masterDataApi = {
   employees: {
-    list: (params: { keyword?: string; is_active?: boolean } = {}) =>
-      apiRequest<Employee[]>(`/api/admin/master-data/employees${buildQuery(params)}`),
+    list: (
+      params: {
+        q?: string
+        keyword?: string
+        workshop?: string
+        is_active?: boolean
+        sort?: string
+        order?: 'asc' | 'desc'
+        page?: number
+        page_size?: number
+      } = {},
+    ) =>
+      apiRequest<PaginatedResponse<Employee>>(
+        `/api/admin/master-data/employees${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+      ),
     create: (payload: EmployeeCreatePayload) =>
       apiRequest<Employee>('/api/admin/master-data/employees', {
         method: 'POST',
@@ -168,20 +305,43 @@ export const masterDataApi = {
         method: 'PATCH',
         body: payload,
       }),
-    remove: (employeeId: number) =>
-      apiRequest<void>(`/api/admin/master-data/employees/${employeeId}`, {
-        method: 'DELETE',
-      }),
-    import: (file: File) =>
-      apiRequest<MasterDataImportResult>('/api/admin/master-data/employees/import', {
-        method: 'POST',
-        body: buildImportFormData(file),
-      }),
+    remove: (employeeId: number, hard = false) =>
+      apiRequest<MasterDataDeleteResponse>(
+        `/api/admin/master-data/employees/${employeeId}${buildQuery({ hard: hard || undefined })}`,
+        { method: 'DELETE' },
+      ),
+    import: (file: File, dryRun = false) =>
+      apiRequest<MasterDataImportResult>(
+        `/api/admin/master-data/employees/import${buildQuery({ dry_run: dryRun || undefined })}`,
+        {
+          method: 'POST',
+          body: buildImportFormData(file),
+        },
+      ),
+    export: (format: ExportFormat = 'xlsx') =>
+      downloadAuthenticatedCsv(
+        `/api/admin/master-data/employees/export${buildQuery({ format })}`,
+        `employees.${format}`,
+      ),
   },
 
   pieceRates: {
-    list: (params: { keyword?: string; process_type?: ProcessType | '' } = {}) =>
-      apiRequest<PieceRate[]>(`/api/admin/master-data/piece-rates${buildQuery(params)}`),
+    list: (
+      params: {
+        q?: string
+        keyword?: string
+        process_type?: ProcessType | ''
+        workshop?: string
+        is_active?: boolean
+        sort?: string
+        order?: 'asc' | 'desc'
+        page?: number
+        page_size?: number
+      } = {},
+    ) =>
+      apiRequest<PaginatedResponse<PieceRate>>(
+        `/api/admin/master-data/piece-rates${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+      ),
     create: (payload: PieceRateCreatePayload) =>
       apiRequest<PieceRate>('/api/admin/master-data/piece-rates', {
         method: 'POST',
@@ -192,20 +352,43 @@ export const masterDataApi = {
         method: 'PATCH',
         body: payload,
       }),
-    remove: (rateId: number) =>
-      apiRequest<void>(`/api/admin/master-data/piece-rates/${rateId}`, {
-        method: 'DELETE',
-      }),
-    import: (file: File) =>
-      apiRequest<MasterDataImportResult>('/api/admin/master-data/piece-rates/import', {
-        method: 'POST',
-        body: buildImportFormData(file),
-      }),
+    remove: (rateId: number, hard = false) =>
+      apiRequest<MasterDataDeleteResponse>(
+        `/api/admin/master-data/piece-rates/${rateId}${buildQuery({ hard: hard || undefined })}`,
+        { method: 'DELETE' },
+      ),
+    import: (file: File, dryRun = false) =>
+      apiRequest<MasterDataImportResult>(
+        `/api/admin/master-data/piece-rates/import${buildQuery({ dry_run: dryRun || undefined })}`,
+        {
+          method: 'POST',
+          body: buildImportFormData(file),
+        },
+      ),
+    export: (format: ExportFormat = 'xlsx') =>
+      downloadAuthenticatedCsv(
+        `/api/admin/master-data/piece-rates/export${buildQuery({ format })}`,
+        `piece_rates.${format}`,
+      ),
   },
 
   vocabularies: {
-    list: (params: { vocab_type?: VocabType | ''; category?: VocabCategory | ''; keyword?: string } = {}) =>
-      apiRequest<SpecVocabulary[]>(`/api/admin/master-data/vocabularies${buildQuery(params)}`),
+    list: (
+      params: {
+        q?: string
+        keyword?: string
+        vocab_type?: VocabType | ''
+        category?: VocabCategory | ''
+        is_active?: boolean
+        sort?: string
+        order?: 'asc' | 'desc'
+        page?: number
+        page_size?: number
+      } = {},
+    ) =>
+      apiRequest<PaginatedResponse<SpecVocabulary>>(
+        `/api/admin/master-data/vocabularies${buildQuery(params as Record<string, string | number | boolean | undefined | null>)}`,
+      ),
     create: (payload: SpecVocabularyCreatePayload) =>
       apiRequest<SpecVocabulary>('/api/admin/master-data/vocabularies', {
         method: 'POST',
@@ -216,21 +399,30 @@ export const masterDataApi = {
         method: 'PATCH',
         body: payload,
       }),
-    remove: (vocabId: number) =>
-      apiRequest<void>(`/api/admin/master-data/vocabularies/${vocabId}`, {
-        method: 'DELETE',
-      }),
-    import: (file: File) =>
-      apiRequest<MasterDataImportResult>('/api/admin/master-data/vocabularies/import', {
-        method: 'POST',
-        body: buildImportFormData(file),
-      }),
+    remove: (vocabId: number, hard = false) =>
+      apiRequest<MasterDataDeleteResponse>(
+        `/api/admin/master-data/vocabularies/${vocabId}${buildQuery({ hard: hard || undefined })}`,
+        { method: 'DELETE' },
+      ),
+    import: (file: File, dryRun = false) =>
+      apiRequest<MasterDataImportResult>(
+        `/api/admin/master-data/vocabularies/import${buildQuery({ dry_run: dryRun || undefined })}`,
+        {
+          method: 'POST',
+          body: buildImportFormData(file),
+        },
+      ),
+    export: (format: ExportFormat = 'xlsx') =>
+      downloadAuthenticatedCsv(
+        `/api/admin/master-data/vocabularies/export${buildQuery({ format })}`,
+        `vocabularies.${format}`,
+      ),
   },
 }
 
 export const filesApi = {
-  imageUrl: (imageId: number, variant: 'proc' | 'orig' = 'proc') =>
+  imageUrl: (imageId: number, variant: 'proc' | 'orig' | 'thumb' = 'proc') =>
     `/api/files/images/${imageId}?variant=${variant}`,
-  fetchImageBlobUrl: (imageId: number, variant: 'proc' | 'orig' = 'proc', signal?: AbortSignal) =>
+  fetchImageBlobUrl: (imageId: number, variant: 'proc' | 'orig' | 'thumb' = 'proc', signal?: AbortSignal) =>
     fetchAuthenticatedBlobUrl(filesApi.imageUrl(imageId, variant), signal),
 }

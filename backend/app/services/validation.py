@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, settings
+from app.core.config import Settings
 from app.models import (
     Employee,
     PieceRate,
@@ -40,6 +40,7 @@ from app.services.reconcile.types import (
     ProcessType,
     TriageStatus,
 )
+from app.services.settings_service import EffectiveConfig, SettingsService
 
 ACTIVE_SUBMISSION_STATUSES = ("draft", "pending_review", "approved")
 IN_PROGRESS_OCR_STATUSES = ("pending", "processing")
@@ -364,15 +365,27 @@ def _build_editable_sheet_input(
     )
 
 
+def _resolve_effective_config(
+    db: Session | None,
+    config: EffectiveConfig | Settings | None,
+) -> EffectiveConfig:
+    if isinstance(config, EffectiveConfig):
+        return config
+    if isinstance(config, Settings):
+        return SettingsService.from_env_only(config)
+    return SettingsService.get_effective(db)
+
+
 def evaluate_submission_with_db(
     db: Session,
     submission: Submission,
-    cfg: Settings = settings,
+    config: EffectiveConfig | Settings | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """Run L3 deterministic validation for an entire submission batch.
 
     Returns (json_serializable_validation_summary, per_image_meta_map).
     """
+    eff = _resolve_effective_config(db, config)
     images = list(submission.images)
     records = list(submission.records)
     base_master = load_master_data_context(db, exclude_submission_id=submission.id)
@@ -432,8 +445,13 @@ def evaluate_submission_with_db(
         res = revalidate_sheet_state(
             sheet_input,
             sheet_master,
-            low_conf_threshold=cfg.OCR_LOW_CONFIDENCE_THRESHOLD,
-            default_unit=cfg.OCR_DEFAULT_UNIT,
+            low_conf_threshold=eff.ocr_low_confidence_threshold,
+            default_unit=eff.ocr_default_unit,
+            workload_high_warning_threshold=eff.workload_high_warning_threshold,
+            max_reasonable_price=eff.max_reasonable_price,
+            price_tolerance=eff.price_tolerance,
+            qty_tolerance=eff.qty_tolerance,
+            auto_verify_green=eff.auto_verify_green,
         )
 
         out_sheet_flags = [_flag_to_out_dict(f, resolved_sheet_codes) for f in res.sheet_flags]
@@ -497,9 +515,10 @@ def evaluate_submission_with_db(
                 proc,
                 rec.workshop,
                 base_master.piece_rates,
+                price_tolerance=eff.price_tolerance,
             )
         )
-        if rec.confidence is not None and rec.confidence < cfg.OCR_LOW_CONFIDENCE_THRESHOLD:
+        if rec.confidence is not None and rec.confidence < eff.ocr_low_confidence_threshold:
             flags.append(
                 FlagItem(
                     code="LOW_CONFIDENCE",
@@ -529,8 +548,8 @@ def evaluate_submission_with_db(
         "sheet_issues": sheet_issues,
         "record_issues": record_issues,
         "thresholds": {
-            "ocr_low_confidence": cfg.OCR_LOW_CONFIDENCE_THRESHOLD,
-            "workload_high_warning": cfg.WORKLOAD_HIGH_WARNING_THRESHOLD,
+            "ocr_low_confidence": eff.ocr_low_confidence_threshold,
+            "workload_high_warning": eff.workload_high_warning_threshold,
         },
     }
     return validation, image_meta_map
@@ -539,9 +558,9 @@ def evaluate_submission_with_db(
 def validate_submission_with_db(
     db: Session,
     submission: Submission,
-    cfg: Settings = settings,
+    config: EffectiveConfig | Settings | None = None,
 ) -> dict[str, Any]:
-    validation, _ = evaluate_submission_with_db(db, submission, cfg=cfg)
+    validation, _ = evaluate_submission_with_db(db, submission, config=config)
     return validation
 
 

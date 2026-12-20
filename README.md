@@ -66,13 +66,27 @@ worklog-ocr/
 
 ## 快速启动
 
+在 Mac 上，双击项目根目录的 **`打开工单核对.command`**，网站就绪后会打开 [工单核对](http://localhost:5173)。重复打开会复用现有服务。用完双击 **`关闭工单核对.command`**。只关闭浏览器不会停止服务。
+
+两个快捷入口都调用根目录的 `worklog.sh`。首次运行需要 `uv` 和 Node.js（含 npm），脚本会在缺少运行环境时安装项目依赖。以下命令可直接在项目根目录执行。
+
 ```bash
-# 1. 启动后端（默认 http://127.0.0.1:8000）
+./worklog.sh          # 启动并打开网站
+./worklog.sh stop     # 关闭前后端
+./worklog.sh restart  # 重启并打开，修改 .env 或后端代码后使用
+./worklog.sh status   # 查看运行状态
+./worklog.sh logs     # 查看脚本最近一次启动的服务日志
+```
+
+### 手动开发模式（后端自动重载）
+
+```bash
+# 终端 1，从项目根目录启动后端（默认 http://127.0.0.1:8000）
 cd backend
 uv sync
 uv run uvicorn app.main:app --reload
 
-# 2. 新开终端启动前端（默认 http://localhost:5173）
+# 终端 2，从项目根目录启动前端（默认 http://localhost:5173）
 cd frontend
 npm install
 npm run dev

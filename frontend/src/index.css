@@ -1,11 +1,15 @@
 @import "tailwindcss";
 
+@theme {
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 @layer base {
   html,
   body {
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--color-slate-50);
+    color: var(--color-slate-900);
   }
 
   /* Subtle scrollbars for dense split-pane tables */
@@ -17,12 +21,18 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #cbd5e1;
+    background: var(--color-slate-300);
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #94a3b8;
+    background: var(--color-slate-400);
   }
+}
+
+/* Keep keyboard focus visible even on controls with focus:outline-none. */
+:where(button, a, [role="button"], input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-blue-500);
+  outline-offset: 1px;
 }
 
 /* Remove default number input spinners for clean tabular cells */

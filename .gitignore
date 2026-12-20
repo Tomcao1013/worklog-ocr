@@ -16,6 +16,7 @@ frontend/dist/
 frontend/.vite/
 
 # Local runtime storage (keep directory structure only)
+storage/run/
 storage/data/*
 !storage/data/.gitkeep
 storage/uploads/*

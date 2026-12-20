@@ -4,8 +4,10 @@ import { Loader2 } from 'lucide-react'
 import type { UserRole } from './api/types'
 import { AppShell } from './components/layout/AppShell'
 import { ToastProvider } from './components/ui/Toast'
+import { AdminAuditLogsPage } from './pages/admin/AdminAuditLogsPage'
 import { AdminMasterDataPage } from './pages/admin/AdminMasterDataPage'
 import { AdminReviewPage } from './pages/admin/AdminReviewPage'
+import { AdminSettingsPage } from './pages/admin/AdminSettingsPage'
 import { AdminSubmissionsPage } from './pages/admin/AdminSubmissionsPage'
 import { AdminUsersPage } from './pages/admin/AdminUsersPage'
 import { FinanceSubmissionsPage } from './pages/finance/FinanceSubmissionsPage'
@@ -27,7 +29,7 @@ function RequireRole({
     return (
       <div className="flex min-h-screen items-center justify-center gap-2 text-sm text-slate-500">
         <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-        <span>正在验证登录状态...</span>
+        <span>加载中…</span>
       </div>
     )
   }
@@ -112,8 +114,25 @@ export function App() {
                 </RequireRole>
               }
             />
+            <Route
+              path="/admin/settings"
+              element={
+                <RequireRole role="admin">
+                  <AdminSettingsPage />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/admin/audit-logs"
+              element={
+                <RequireRole role="admin">
+                  <AdminAuditLogsPage />
+                </RequireRole>
+              }
+            />
 
             <Route path="/" element={<HomeRedirect />} />
+
             <Route path="*" element={<HomeRedirect />} />
           </Routes>
         </AuthProvider>

@@ -10,6 +10,8 @@ import { useNavigate } from 'react-router-dom'
 import { getStoredToken, setStoredToken, setUnauthorizedHandler } from '../api/client'
 import { adminApi, authApi, financeApi } from '../api/endpoints'
 import type { User } from '../api/types'
+import { todayIsoDate } from '../utils/format'
+import { clearRecentlyReviewed } from '../utils/recentlyReviewed'
 import { useToast } from '../components/ui/Toast'
 
 interface AuthContextValue {
@@ -19,6 +21,7 @@ interface AuthContextValue {
   badgeCount: number
   login: (username: string, password: string) => Promise<User>
   logout: () => void
+  updateSession: (nextToken: string, nextUser: User) => void
   refreshBadgeCount: () => Promise<void>
 }
 
@@ -40,8 +43,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     try {
       if (u.role === 'finance') {
-        const res = await financeApi.listSubmissions({ page: 1, page_size: 1 })
-        setBadgeCount(res.status_counts.rejected || 0)
+        const summary = await financeApi.getSummary(todayIsoDate().slice(0, 7))
+        setBadgeCount(summary.rejected_count)
       } else {
         const stats = await adminApi.getStats()
         setBadgeCount(stats.pending_review || 0)
@@ -53,6 +56,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      clearRecentlyReviewed()
       setUser(null)
       setToken(null)
       setBadgeCount(0)
@@ -95,6 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(
     async (username: string, password: string): Promise<User> => {
       const res = await authApi.login(username, password)
+      clearRecentlyReviewed()
       setStoredToken(res.access_token)
       setToken(res.access_token)
       setUser(res.user)
@@ -105,12 +110,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = useCallback(() => {
+    clearRecentlyReviewed()
     setStoredToken(null)
     setToken(null)
     setUser(null)
     setBadgeCount(0)
     navigate('/login', { replace: true })
   }, [navigate])
+
+  const updateSession = useCallback((nextToken: string, nextUser: User) => {
+    setStoredToken(nextToken)
+    setToken(nextToken)
+    setUser(nextUser)
+  }, [])
 
   return (
     <AuthContext.Provider
@@ -121,9 +133,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         badgeCount,
         login,
         logout,
-        refreshBadgeCount: () => refreshBadgeCount(user),
+        updateSession,
+        refreshBadgeCount,
       }}
     >
+
       {children}
     </AuthContext.Provider>
   )

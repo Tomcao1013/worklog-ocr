@@ -65,7 +65,7 @@ def test_palette_transparency_and_non_rgb_converted_to_rgb(tmp_path):
     img_p.save(orig_p)
 
     res_p = preprocess_image(orig_p, proc_p, max_edge=2560)
-    assert res_p.low_resolution is False
+    assert res_p.low_resolution is True  # short edge 800 < default LOW_RES_SHORT_EDGE (900)
     with Image.open(proc_p) as out:
         assert out.mode == "RGB"
         assert out.size == (1000, 800)

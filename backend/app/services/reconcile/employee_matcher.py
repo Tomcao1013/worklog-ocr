@@ -3,8 +3,8 @@ import re
 from app.services.reconcile.types import FlagItem, MasterEmployee, ProcessType
 
 _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
-EMP_LABEL_RE = re.compile(r"^(\d{2,4})\s*([车称挑])?$")
-EMP_CODE_RE = re.compile(r"^\d{2,4}$")
+EMP_LABEL_RE = re.compile(r"^(\d{1,4})\s*([车称挑])?$")
+EMP_CODE_RE = re.compile(r"^\d{1,4}$")
 
 PROCESS_DISPLAY_NAMES: dict[ProcessType, str] = {
     "chemao": "车毛",

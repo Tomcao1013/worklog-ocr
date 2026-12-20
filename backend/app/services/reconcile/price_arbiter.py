@@ -7,8 +7,8 @@ from app.services.reconcile.types import FlagItem, MasterPieceRate, ProcessType
 
 SHEET_NO_EXCLUDE_RE = re.compile(r"No\.?\s*\d{6,8}", re.IGNORECASE)
 UNIT_OR_CJK_RE = re.compile(r"(cm|mm|克|支|条|码|股|米|[\u4e00-\u9fff])", re.IGNORECASE)
-MAX_REASONABLE_PRICE = Decimal(500)
-PRICE_TOLERANCE = Decimal("0.0001")
+MAX_REASONABLE_PRICE = Decimal("50.0")
+PRICE_TOLERANCE = Decimal("0.01")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -37,10 +37,12 @@ def normalize_label_ref(label: str) -> str:
 
 def filter_price_candidates(
     candidates: Sequence[RedInkCandidate],
+    max_reasonable_price: float = 50.0,
 ) -> tuple[list[tuple[RedInkCandidate, Decimal]], list[FlagItem]]:
     """Filter red-ink candidates into valid unit prices plus suspicious flags."""
     valid: list[tuple[RedInkCandidate, Decimal]] = []
     flags: list[FlagItem] = []
+    max_price = Decimal(str(max_reasonable_price))
 
     for cand in candidates:
         text = (cand.text_raw or "").strip()
@@ -52,13 +54,13 @@ def filter_price_candidates(
             continue
 
         price = to_price_decimal(cand.numeric_value)
-        if price is None or price <= 0 or price > MAX_REASONABLE_PRICE:
+        if price is None or price <= 0 or price > max_price:
             flags.append(
                 FlagItem(
                     code="SUSPICIOUS_PRICE",
                     severity="warning",
                     field="main_unit_price" if cand.zone != "bottom_process" else "unit_price",
-                    message=f"红字候选「{text}」数值异常（需 > 0 且 <= {MAX_REASONABLE_PRICE}），已排除",
+                    message=f"红字候选「{text}」数值异常（需 > 0 且 <= {max_price:g}），已排除",
                     meta={"text_raw": text, "numeric_value": cand.numeric_value, "zone": cand.zone},
                 )
             )
@@ -242,6 +244,7 @@ def check_price_against_master(
     process_type: ProcessType | str,
     workshop: str,
     piece_rates: Sequence[MasterPieceRate],
+    price_tolerance: float = 0.01,
 ) -> list[FlagItem]:
     """Cross-check an assigned unit price against master piece_rates."""
     if unit_price is None or unit_price <= 0:
@@ -262,7 +265,8 @@ def check_price_against_master(
 
     master_price = clean_price_decimal(rate.unit_price)
     actual_price = clean_price_decimal(unit_price)
-    if abs(actual_price - master_price) > PRICE_TOLERANCE:
+    tol = Decimal(str(price_tolerance))
+    if abs(actual_price - master_price) > tol:
         return [
             FlagItem(
                 code="PRICE_CONFLICT",

@@ -49,12 +49,18 @@ def verify_password(password: str, password_hash: str) -> bool:
     return hmac.compare_digest(derived, expected)
 
 
-def create_access_token(user_id: int, role: str, expires_minutes: int | None = None) -> str:
+def create_access_token(
+    user_id: int,
+    role: str,
+    token_version: int = 0,
+    expires_minutes: int | None = None,
+) -> str:
     expire_delta = timedelta(minutes=expires_minutes or settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
         "sub": str(user_id),
         "role": role,
+        "tv": token_version,
         "iat": now,
         "exp": now + expire_delta,
     }
@@ -63,3 +69,4 @@ def create_access_token(user_id: int, role: str, expires_minutes: int | None = N
 
 def decode_access_token(token: str) -> dict[str, Any]:
     return jwt.decode(token, settings.SECRET_KEY, algorithms=[JWT_ALGORITHM])
+

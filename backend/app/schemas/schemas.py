@@ -21,6 +21,11 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -29,6 +34,7 @@ class UserOut(BaseModel):
     display_name: str
     role: Literal["finance", "admin"]
     is_active: bool
+    last_login_at: datetime | None = None
     created_at: datetime
 
 
@@ -178,6 +184,26 @@ class WorkRecordOut(BaseModel):
     updated_at: datetime
 
 
+class ReviewAnnotation(BaseModel):
+    image_id: int | None = None
+    record_id: int | None = None
+    field: str | None = None
+    message: str = Field(min_length=1, max_length=500)
+
+
+class ReviewEventOut(BaseModel):
+    id: int
+    submission_id: int
+    action: Literal["submit", "approve", "reject", "reopen"]
+    from_status: str
+    to_status: str
+    actor_id: int
+    actor_name: str
+    comment: str | None = None
+    annotations: list[ReviewAnnotation] = Field(default_factory=list)
+    created_at: datetime
+
+
 class SubmissionDetail(BaseModel):
     id: int
     submission_no: str
@@ -187,15 +213,18 @@ class SubmissionDetail(BaseModel):
     work_date: date
     remark: str
     status: SubmissionStatus
+    version: int = 1
     reviewer_id: int | None = None
     reviewer_name: str | None = None
     review_comment: str | None = None
     submitted_at: datetime | None = None
     reviewed_at: datetime | None = None
+    exported_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     images: list[SubmissionImageOut]
     records: list[WorkRecordOut]
+    review_events: list[ReviewEventOut] = Field(default_factory=list)
     validation: ValidationSummary
 
 
@@ -205,9 +234,12 @@ class SubmissionListItem(BaseModel):
     work_date: date
     remark: str
     status: SubmissionStatus
+    version: int = 1
+    reviewer_name: str | None = None
     review_comment: str | None = None
     submitted_at: datetime | None = None
     reviewed_at: datetime | None = None
+    exported_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     image_count: int
@@ -219,6 +251,11 @@ class SubmissionListItem(BaseModel):
     triage_summary: dict[str, int] = Field(default_factory=dict)
 
 
+class FinanceSubmissionListItem(SubmissionListItem):
+    ocr_failed_count: int = 0
+    ocr_processing_count: int = 0
+
+
 class StatusCounts(BaseModel):
     all: int = 0
     draft: int = 0
@@ -228,11 +265,41 @@ class StatusCounts(BaseModel):
 
 
 class FinanceSubmissionListResponse(BaseModel):
-    items: list[SubmissionListItem]
+    items: list[FinanceSubmissionListItem]
     total: int
     page: int
     page_size: int
     status_counts: StatusCounts
+
+
+class FinanceSummaryItem(BaseModel):
+    id: int
+    submission_no: str
+    work_date: date
+    status: SubmissionStatus
+    image_count: int
+    record_count: int
+    review_comment: str | None
+    submitted_at: datetime | None
+    reviewed_at: datetime | None
+    updated_at: datetime
+
+
+class FinanceMonthSummary(BaseModel):
+    month: str
+    approved_count: int
+    approved_amount: float
+    unexported_count: int
+
+
+class FinanceSummaryOut(BaseModel):
+    rejected_count: int
+    draft_count: int
+    pending_review_count: int
+    rejected: list[FinanceSummaryItem]
+    drafts: list[FinanceSummaryItem]
+    pending: list[FinanceSummaryItem]
+    month: FinanceMonthSummary
 
 
 class SubmissionCreate(BaseModel):
@@ -266,6 +333,7 @@ class WorkRecordUpsert(BaseModel):
 class SubmissionUpdate(BaseModel):
     work_date: date | None = None
     remark: str | None = None
+    version: int | None = None
     images: list[SubmissionImageUpdate] | None = None
     records: list[WorkRecordUpsert] = Field(default_factory=list)
 
@@ -276,6 +344,8 @@ class AdminStats(BaseModel):
     today_submitted: int = 0
     approved: int = 0
     rejected: int = 0
+    oldest_pending_hours: float | None = None
+    ocr_failed_images: int = 0
 
 
 class AdminSubmissionListItem(SubmissionListItem):
@@ -290,11 +360,171 @@ class AdminSubmissionListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+    status_counts: StatusCounts = Field(default_factory=StatusCounts)
 
 
 class ReviewRequest(BaseModel):
     action: Literal["approve", "reject"]
     review_comment: str | None = None
+    version: int | None = None
+    annotations: list[ReviewAnnotation] = Field(default_factory=list)
+
+
+class ReopenRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+    version: int | None = None
+
+
+class SubmissionNeighbors(BaseModel):
+    prev_id: int | None = None
+    next_id: int | None = None
+    next_pending_id: int | None = None
+    remaining_pending_count: int = 0
+
+
+# ===== Settings =====
+class SettingUpdate(BaseModel):
+    key: str
+    value: Any = None
+    clear: bool = False
+    version: int | None = None
+
+
+class SettingsUpdateRequest(BaseModel):
+    items: list[SettingUpdate] = Field(default_factory=list)
+
+
+class SettingsItemOut(BaseModel):
+    key: str
+    group: str
+    label: str
+    description: str
+    value_type: Literal["str", "int", "float", "bool", "secret"]
+    value: Any = None
+    source: Literal["db", "env", "default"]
+    is_secret: bool = False
+    has_value: bool = False
+    version: int = 0
+    updated_at: datetime | None = None
+    constraints: dict[str, Any] = Field(default_factory=dict)
+
+
+class SettingsResponse(BaseModel):
+    items: list[SettingsItemOut]
+    env_only: list[dict[str, str]] = Field(default_factory=list)
+
+
+class OCRTestRequest(BaseModel):
+    provider: str | None = None
+    api_base_url: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    model: str | None = None
+    structured_mode: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1, le=10)
+
+
+class OCRTestResponse(BaseModel):
+    ok: bool
+    provider: str
+    model: str
+    latency_ms: int
+    structured_mode_used: str | None = None
+    json_schema_supported: bool | None = None
+    message: str
+
+
+# ===== Audit & Metrics =====
+class AuditLogOut(BaseModel):
+    id: int
+    actor_id: int | None = None
+    actor_name: str | None = None
+    actor_username: str | None = None
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    summary: str
+    diff: Any = None
+    ip_address: str | None = None
+    created_at: datetime
+
+
+class AuditLogListResponse(BaseModel):
+    items: list[AuditLogOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class OcrErrorCount(BaseModel):
+    error_code: str
+    count: int
+
+
+class OcrModelUsage(BaseModel):
+    model: str | None
+    provider: str
+    calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_cost: float | None
+
+
+class OcrUsageOut(BaseModel):
+    calls: int
+    failed_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    calls_missing_usage: int
+    estimated_cost: float | None
+    cost_per_submission: float | None
+    latency_p50_ms: float | None
+    latency_p95_ms: float | None
+    top_errors: list[OcrErrorCount]
+    by_model: list[OcrModelUsage]
+    last_success_at: datetime | None
+    price_input_per_mtok: float
+    price_output_per_mtok: float
+
+
+class UploaderThroughput(BaseModel):
+    user_id: int
+    display_name: str
+    submitted_count: int
+
+
+class ReviewerThroughput(BaseModel):
+    user_id: int
+    display_name: str
+    approved_count: int
+    rejected_count: int
+
+
+class ThroughputOut(BaseModel):
+    uploaders: list[UploaderThroughput]
+    reviewers: list[ReviewerThroughput]
+
+
+class MetricsQualityOut(BaseModel):
+    avg_review_hours: float | None = None
+    low_confidence_rate: float | None = None
+    manual_edit_rate: float | None = None
+    rejection_rate: float | None = None
+
+
+class MetricsOverviewOut(MetricsQualityOut):
+    range: Literal["1d", "7d", "30d"]
+    usage: OcrUsageOut
+    quality: MetricsQualityOut
+    throughput: ThroughputOut
+    rejected_awaiting_fix_count: int = 0
+    pending_review_count: int = 0
+    oldest_pending_hours: float | None = None
+    ocr_failed_images_count: int = 0
+    ocr_processing_images_count: int = 0
+    ocr_total_calls: int = 0
+    ocr_success_rate: float | None = None
+    ocr_avg_latency_ms: float | None = None
 
 
 class UserCreate(BaseModel):
@@ -306,6 +536,7 @@ class UserCreate(BaseModel):
 
 class UserUpdate(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    role: Literal["finance", "admin"] | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
 
@@ -406,8 +637,38 @@ class SpecVocabularyOut(BaseModel):
     updated_at: datetime
 
 
+class EmployeeListResponse(BaseModel):
+    items: list[EmployeeOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class PieceRateListResponse(BaseModel):
+    items: list[PieceRateOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class SpecVocabularyListResponse(BaseModel):
+    items: list[SpecVocabularyOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class ImportRowResult(BaseModel):
+    row: int
+    action: Literal["create", "update", "skip", "error"]
+    key: str = ""
+    message: str = ""
+
+
 class MasterDataImportResult(BaseModel):
     created: int = 0
     updated: int = 0
     skipped: int = 0
+    dry_run: bool = False
     errors: list[str] = Field(default_factory=list)
+    rows: list[ImportRowResult] = Field(default_factory=list)

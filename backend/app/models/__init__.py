@@ -1,9 +1,14 @@
 from app.models.models import (
+    AppSetting,
+    AuditLog,
     Employee,
+    OcrCall,
     PieceRate,
     SpecVocabulary,
     Submission,
+    SubmissionCounter,
     SubmissionImage,
+    SubmissionReviewEvent,
     User,
     WorkRecord,
     WorkRecordDailyCell,
@@ -11,11 +16,16 @@ from app.models.models import (
 )
 
 __all__ = [
+    "AppSetting",
+    "AuditLog",
     "Employee",
+    "OcrCall",
     "PieceRate",
     "SpecVocabulary",
     "Submission",
+    "SubmissionCounter",
     "SubmissionImage",
+    "SubmissionReviewEvent",
     "User",
     "WorkRecord",
     "WorkRecordDailyCell",

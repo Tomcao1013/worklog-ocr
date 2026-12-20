@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 import openpyxl
 from fastapi.responses import StreamingResponse
-from openpyxl.styles import Font
+from openpyxl.styles import Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.models import Submission, SubmissionImage, WorkRecord
@@ -51,6 +51,22 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _QTY_ZERO = Decimal(0)
 _AMT_QUANT = Decimal("0.01")
 _PRICE_QUANT = Decimal("0.0001")
+
+_SUBTOTAL_FONT = Font(bold=True)
+_SUBTOTAL_FILL = PatternFill(fill_type="solid", start_color="F1F5F9", end_color="F1F5F9")
+_SUBTOTAL_BORDER = Border(
+    top=Side(style="thin", color="CBD5E1"),
+    bottom=Side(style="thin", color="CBD5E1"),
+)
+
+_TOTAL_FONT = Font(bold=True)
+_TOTAL_FILL = PatternFill(fill_type="solid", start_color="E2E8F0", end_color="E2E8F0")
+_TOTAL_BORDER = Border(
+    top=Side(style="thin", color="94A3B8"),
+    bottom=Side(style="double", color="64748B"),
+)
+
+CategoryKey = tuple[str, str, Decimal | None, str]
 
 
 def _safe_excel_text(value: object) -> str:
@@ -123,8 +139,9 @@ def _format_audit_trace(rec: WorkRecord) -> str:
 
 
 def _collect_rows(submissions: list[Submission]):
-    """Build detail rows and exact Decimal aggregates for all 3 sheets."""
+    """Build detail rows, per-submission category groups, and exact Decimal aggregates."""
     detail_rows: list[list[object]] = []
+    detail_groups: list[tuple[CategoryKey, list[list[object]]]] = []
     emp_groups: dict[tuple[str, str, str], dict[str, object]] = {}
     pp_groups: dict[tuple[str, Decimal | None], dict[str, Decimal]] = defaultdict(
         lambda: {"qty": _QTY_ZERO, "amount": _QTY_ZERO}
@@ -134,12 +151,14 @@ def _collect_rows(submissions: list[Submission]):
         img_map = {img.id: img for img in sub.images}
         uploader_name = sub.uploader.display_name if sub.uploader else ""
         reviewer_name = sub.reviewer.display_name if sub.reviewer else ""
+        sub_groups: dict[CategoryKey, list[list[object]]] = {}
 
         for rec in sub.records:
             img = img_map.get(rec.image_id) if rec.image_id is not None else None
             sheet_no = (img.sheet_no or "").strip() if img else ""
             product_label = _record_product_label(rec, img)
             spec_detail = _record_spec_detail(img)
+            unit_str = (rec.unit or "").strip()
 
             qty_dec = _to_decimal(rec.quantity)
             price_dec = _to_decimal(rec.unit_price)
@@ -148,25 +167,27 @@ def _collect_rows(submissions: list[Submission]):
             if amount_dec is None and qty_dec is not None and norm_price is not None:
                 amount_dec = (qty_dec * norm_price).quantize(_AMT_QUANT, rounding=ROUND_HALF_UP)
 
-            detail_rows.append(
-                [
-                    _safe_excel_text(sub.submission_no),
-                    _safe_excel_text(sheet_no),
-                    _safe_excel_text(rec.staff_code),
-                    _safe_excel_text(rec.staff_name),
-                    _safe_excel_text(rec.workshop),
-                    _safe_excel_text(product_label),
-                    _safe_excel_text(spec_detail),
-                    None if qty_dec is None else qty_dec,
-                    _safe_excel_text(rec.unit or ""),
-                    None if norm_price is None else norm_price,
-                    None if amount_dec is None else amount_dec,
-                    _safe_excel_text(rec.note or ""),
-                    _safe_excel_text(_format_audit_trace(rec)),
-                    _safe_excel_text(uploader_name),
-                    _safe_excel_text(reviewer_name),
-                ]
-            )
+            row_vals: list[object] = [
+                _safe_excel_text(sub.submission_no),
+                _safe_excel_text(sheet_no),
+                _safe_excel_text(rec.staff_code),
+                _safe_excel_text(rec.staff_name),
+                _safe_excel_text(rec.workshop),
+                _safe_excel_text(product_label),
+                _safe_excel_text(spec_detail),
+                None if qty_dec is None else qty_dec,
+                _safe_excel_text(unit_str),
+                None if norm_price is None else norm_price,
+                None if amount_dec is None else amount_dec,
+                _safe_excel_text(rec.note or ""),
+                _safe_excel_text(_format_audit_trace(rec)),
+                _safe_excel_text(uploader_name),
+                _safe_excel_text(reviewer_name),
+            ]
+            detail_rows.append(row_vals)
+
+            cat_key: CategoryKey = (product_label, spec_detail, norm_price, unit_str)
+            sub_groups.setdefault(cat_key, []).append(row_vals)
 
             # Sheet 2: aggregate by (staff_code, staff_name, workshop)
             emp_key = (
@@ -191,6 +212,8 @@ def _collect_rows(submissions: list[Submission]):
                 pp_groups[pp_key]["qty"] += qty_dec
             if amount_dec is not None:
                 pp_groups[pp_key]["amount"] += amount_dec
+
+        detail_groups.extend(sub_groups.items())
 
     emp_rows: list[list[object]] = []
     for (staff_code, staff_name, workshop), bucket in sorted(
@@ -224,7 +247,7 @@ def _collect_rows(submissions: list[Submission]):
             ]
         )
 
-    return detail_rows, emp_rows, pp_rows
+    return detail_rows, detail_groups, emp_rows, pp_rows
 
 
 def _display_width(value: object) -> int:
@@ -237,31 +260,147 @@ def _display_width(value: object) -> int:
     return width
 
 
+def _autosize_columns(ws, col_count: int) -> None:
+    max_widths = [0] * col_count
+    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=col_count, values_only=True):
+        for idx, val in enumerate(row):
+            max_widths[idx] = max(max_widths[idx], _display_width(val))
+    for col_idx, max_w in enumerate(max_widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_w + 3, 10), 42)
+
+
+def _style_summary_row(
+    ws,
+    row_idx: int,
+    col_count: int,
+    font: Font,
+    fill: PatternFill,
+    border: Border,
+    numeric_formats: dict[int, str],
+) -> None:
+    for col_idx in range(1, col_count + 1):
+        cell = ws.cell(row=row_idx, column=col_idx)
+        cell.font = font
+        cell.fill = fill
+        cell.border = border
+        fmt = numeric_formats.get(col_idx)
+        if fmt and cell.value is not None:
+            cell.number_format = fmt
+
+
+def _write_detail_sheet(
+    ws,
+    headers: list[str],
+    detail_groups: list[tuple[CategoryKey, list[list[object]]]],
+    numeric_formats: dict[int, str],
+) -> None:
+    col_count = len(headers)
+    bold_font = Font(bold=True)
+    ws.append(headers)
+    for col_idx in range(1, col_count + 1):
+        ws.cell(row=1, column=col_idx).font = bold_font
+
+    subtotal_row_indices: list[int] = []
+    total_detail_count = 0
+    non_empty_units: set[str] = set()
+
+    for (product_label, spec_detail, norm_price, unit_str), group_rows in detail_groups:
+        start_row = ws.max_row + 1
+        for row in group_rows:
+            ws.append(row)
+            cur_row = ws.max_row
+            for col_idx, fmt in numeric_formats.items():
+                cell = ws.cell(row=cur_row, column=col_idx)
+                if cell.value is not None:
+                    cell.number_format = fmt
+            total_detail_count += 1
+            if unit_str:
+                non_empty_units.add(unit_str)
+        end_row = ws.max_row
+
+        subtotal_row: list[object] = [None] * col_count
+        subtotal_row[5] = f"【小计】{product_label}（{len(group_rows)}条）"
+        subtotal_row[6] = _safe_excel_text(spec_detail)
+        subtotal_row[7] = f"=SUM(H{start_row}:H{end_row})"
+        subtotal_row[8] = _safe_excel_text(unit_str)
+        subtotal_row[9] = norm_price
+        subtotal_row[10] = f"=SUM(K{start_row}:K{end_row})"
+        ws.append(subtotal_row)
+        sub_row_idx = ws.max_row
+        subtotal_row_indices.append(sub_row_idx)
+        _style_summary_row(
+            ws,
+            sub_row_idx,
+            col_count,
+            _SUBTOTAL_FONT,
+            _SUBTOTAL_FILL,
+            _SUBTOTAL_BORDER,
+            numeric_formats,
+        )
+
+    if total_detail_count > 0:
+        common_unit = next(iter(non_empty_units)) if len(non_empty_units) == 1 else ""
+        qty_refs = ",".join(f"H{r}" for r in subtotal_row_indices)
+        amt_refs = ",".join(f"K{r}" for r in subtotal_row_indices)
+        total_row: list[object] = [None] * col_count
+        total_row[5] = f"【总计】（共{total_detail_count}条）"
+        total_row[7] = f"=SUM({qty_refs})"
+        total_row[8] = _safe_excel_text(common_unit)
+        total_row[10] = f"=SUM({amt_refs})"
+        ws.append(total_row)
+        _style_summary_row(
+            ws,
+            ws.max_row,
+            col_count,
+            _TOTAL_FONT,
+            _TOTAL_FILL,
+            _TOTAL_BORDER,
+            {8: "0.##", 11: "0.00"},
+        )
+
+    _autosize_columns(ws, col_count)
+
+
 def _write_sheet(
     ws,
     headers: list[str],
     rows: list[list[object]],
     numeric_formats: dict[int, str],
+    total_sum_cols: list[int] | None = None,
 ) -> None:
+    col_count = len(headers)
     bold_font = Font(bold=True)
     ws.append(headers)
-    for col_idx in range(1, len(headers) + 1):
+    for col_idx in range(1, col_count + 1):
         ws.cell(row=1, column=col_idx).font = bold_font
 
     for row in rows:
-        excel_row = [float(v) if isinstance(v, Decimal) else v for v in row]
-        ws.append(excel_row)
+        ws.append(row)
         cur_row = ws.max_row
         for col_idx, fmt in numeric_formats.items():
             cell = ws.cell(row=cur_row, column=col_idx)
             if cell.value is not None:
                 cell.number_format = fmt
 
-    for col_idx, header in enumerate(headers, start=1):
-        max_w = _display_width(header)
-        for row in rows:
-            max_w = max(max_w, _display_width(row[col_idx - 1]))
-        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_w + 3, 10), 42)
+    if total_sum_cols and len(rows) > 0:
+        last_data_row = ws.max_row
+        total_row: list[object] = [None] * col_count
+        total_row[0] = "【总计】"
+        for col_idx in total_sum_cols:
+            col_letter = get_column_letter(col_idx)
+            total_row[col_idx - 1] = f"=SUM({col_letter}2:{col_letter}{last_data_row})"
+        ws.append(total_row)
+        _style_summary_row(
+            ws,
+            ws.max_row,
+            col_count,
+            _TOTAL_FONT,
+            _TOTAL_FILL,
+            _TOTAL_BORDER,
+            {col_idx: numeric_formats[col_idx] for col_idx in total_sum_cols if col_idx in numeric_formats},
+        )
+
+    _autosize_columns(ws, col_count)
 
 
 def _content_disposition(filename: str) -> str:
@@ -270,15 +409,15 @@ def _content_disposition(filename: str) -> str:
 
 
 def build_xlsx_response(submissions: list[Submission], filename: str) -> StreamingResponse:
-    detail_rows, emp_rows, pp_rows = _collect_rows(submissions)
+    _, detail_groups, emp_rows, pp_rows = _collect_rows(submissions)
     wb = openpyxl.Workbook()
 
     ws_detail = wb.active
     ws_detail.title = "工资明细"
-    _write_sheet(
+    _write_detail_sheet(
         ws_detail,
         DETAIL_HEADERS,
-        detail_rows,
+        detail_groups,
         numeric_formats={8: "0.##", 10: "0.00##", 11: "0.00"},
     )
 
@@ -288,6 +427,7 @@ def build_xlsx_response(submissions: list[Submission], filename: str) -> Streami
         EMPLOYEE_SUMMARY_HEADERS,
         emp_rows,
         numeric_formats={4: "0", 5: "0.##", 6: "0.00"},
+        total_sum_cols=[5, 6],
     )
 
     ws_pp = wb.create_sheet(title="按品名与单价汇总")
@@ -296,6 +436,7 @@ def build_xlsx_response(submissions: list[Submission], filename: str) -> Streami
         PRODUCT_PRICE_SUMMARY_HEADERS,
         pp_rows,
         numeric_formats={2: "0.00##", 3: "0.##", 4: "0.00"},
+        total_sum_cols=[3, 4],
     )
 
     buf = io.BytesIO()
@@ -319,7 +460,7 @@ def _format_decimal_csv(value: object) -> str:
 
 
 def build_csv_response(submissions: list[Submission], filename: str) -> StreamingResponse:
-    detail_rows, _, _ = _collect_rows(submissions)
+    detail_rows, _, _, _ = _collect_rows(submissions)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(DETAIL_HEADERS)

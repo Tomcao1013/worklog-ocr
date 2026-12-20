@@ -63,7 +63,18 @@ export function SplitPane({
       <div
         role="separator"
         aria-orientation="vertical"
-        title="拖拽调整分屏比例，双击复位"
+        aria-label="调整原图宽度"
+        aria-valuemin={minRatio}
+        aria-valuemax={maxRatio}
+        aria-valuenow={Math.round(ratio)}
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Enter') return
+          event.preventDefault()
+          event.stopPropagation()
+          const step = event.key === 'ArrowLeft' ? -5 : 5
+          setRatio(event.key === 'Enter' ? defaultRatio : Math.min(maxRatio, Math.max(minRatio, ratio + step)))
+        }}
         onPointerDown={handlePointerDown}
         onDoubleClick={() => setRatio(defaultRatio)}
         className="group relative z-10 flex w-1 shrink-0 cursor-col-resize items-center justify-center bg-slate-200 transition-colors hover:bg-blue-400"

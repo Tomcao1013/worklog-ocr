@@ -11,7 +11,7 @@ from app.services.reconcile.types import (
     ReconciledRecord,
 )
 
-QTY_TOLERANCE = 1e-6
+QTY_TOLERANCE = 0.01
 
 
 def compute_amount(
@@ -54,6 +54,7 @@ def sum_valid_daily_cells(
 def resolve_authoritative_quantity(
     row_total: TextValueField | None,
     daily_cells: Sequence[DailyCellExtraction | ReconciledDailyCell | EditableDailyCellInput],
+    qty_tolerance: float = 0.01,
 ) -> tuple[float | None, QuantitySource, list[FlagItem]]:
     """Determine authoritative row quantity and check row-level arithmetic."""
     daily_sum, valid_count = sum_valid_daily_cells(daily_cells)
@@ -72,7 +73,7 @@ def resolve_authoritative_quantity(
             )
             return qty, "row_total", flags
 
-        if valid_count > 0 and abs(daily_sum - qty) > QTY_TOLERANCE:
+        if valid_count > 0 and abs(daily_sum - qty) > qty_tolerance:
             flags.append(
                 FlagItem(
                     code="ROW_SUM_MISMATCH",
@@ -166,6 +167,7 @@ def _sum_quantities(records: Sequence[ReconciledRecord]) -> float | None:
 def check_sheet_arithmetic(
     records: Sequence[ReconciledRecord],
     upper_grand_total: float | None,
+    qty_tolerance: float = 0.01,
 ) -> tuple[dict[str, float | None], list[FlagItem]]:
     """Run sheet-level grand total and cross-process consistency checks."""
     upper_sum = _sum_quantities([r for r in records if r.section == "upper_main"])
@@ -182,7 +184,7 @@ def check_sheet_arithmetic(
     flags: list[FlagItem] = []
 
     if upper_grand_total is not None and upper_sum is not None:
-        if abs(upper_sum - upper_grand_total) > QTY_TOLERANCE:
+        if abs(upper_sum - upper_grand_total) > qty_tolerance:
             flags.append(
                 FlagItem(
                     code="GRAND_TOTAL_MISMATCH",
@@ -211,7 +213,7 @@ def check_sheet_arithmetic(
 
     present_sums = [s for s in (main_sum, chemao_sum, chengmao_sum) if s is not None]
     if len(present_sums) >= 2 and any(
-        abs(s - present_sums[0]) > QTY_TOLERANCE for s in present_sums[1:]
+        abs(s - present_sums[0]) > qty_tolerance for s in present_sums[1:]
     ):
         parts = []
         if main_sum is not None:

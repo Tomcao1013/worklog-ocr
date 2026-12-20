@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
-import { AlertCircle, AlertTriangle, Check, Info, Undo2 } from 'lucide-react'
 import type { FlagItem, SubmissionImage, TriageStatus } from '../../api/types'
-import { formatNumber } from '../../utils/format'
+import { EMPTY, formatNumber, formatUnitPrice } from '../../utils/format'
 import { Badge, type BadgeTone } from '../ui/Badge'
 
 export interface SheetHeaderCardProps {
@@ -17,13 +16,15 @@ export interface SheetHeaderCardProps {
 }
 
 const TRIAGE_META: Record<TriageStatus, { label: string; tone: BadgeTone; dot: string }> = {
-  green: { label: '绿灯', tone: 'emerald', dot: 'bg-emerald-500' },
-  yellow: { label: '黄灯待核', tone: 'amber', dot: 'bg-amber-400' },
-  red: { label: '红灯阻断', tone: 'rose', dot: 'bg-rose-500' },
+  green: { label: '已就绪', tone: 'emerald', dot: 'bg-emerald-500' },
+  yellow: { label: '待确认', tone: 'amber', dot: 'bg-amber-400' },
+  red: { label: '有错误', tone: 'rose', dot: 'bg-rose-500' },
 }
 
 const SHEET_FLAG_LABELS: Record<string, string> = {
   OCR_FAILED: '识别失败',
+  PARSE_ERROR: '识别错误',
+  WORKLOAD_HIGH_WARNING: '数量偏高',
   MISSING_SHEET_NO: '缺少单号',
   SPEC_UNRESOLVED: '规格待确认',
   MULTIPLE_MAIN_PRICES: '多主单价',
@@ -80,6 +81,7 @@ export function SheetHeaderCard({
   }, [image.id, image.main_unit_price])
 
   const rawSpecText = buildRawSpecText(image)
+  const product = image.normalized_product?.trim() || rawSpecText
   const triage = TRIAGE_META[image.triage_status] || TRIAGE_META.yellow
   const flags = image.flags || []
 
@@ -124,8 +126,11 @@ export function SheetHeaderCard({
         <label className="flex items-center gap-1.5">
           <span className="shrink-0 text-slate-500">单号</span>
           {readOnly ? (
-            <span className="font-semibold text-slate-900 tabular-nums">
-              {image.sheet_no?.trim() || '未填写'}
+            <span
+              className={`max-w-36 truncate font-mono tabular-nums font-semibold ${image.sheet_no?.trim() ? 'text-slate-900' : 'text-slate-300'}`}
+              title={image.sheet_no || undefined}
+            >
+              {image.sheet_no?.trim() || EMPTY}
             </span>
           ) : (
             <input
@@ -133,7 +138,8 @@ export function SheetHeaderCard({
               value={image.sheet_no || ''}
               onChange={(e) => onChangeHeader?.(image.id, { sheet_no: e.target.value })}
               placeholder="如 0018537"
-              className={`h-7 w-24 rounded border px-2 text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
+              title={image.sheet_no || undefined}
+              className={`h-7 w-24 rounded-md border px-2 text-xs font-medium font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
                 focusedField === 'sheet_no'
                   ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
                   : !image.sheet_no?.trim()
@@ -148,8 +154,8 @@ export function SheetHeaderCard({
         <label className="flex min-w-[180px] flex-1 items-center gap-1.5">
           <span className="shrink-0 text-slate-500">品名/规格</span>
           {readOnly ? (
-            <span className="truncate font-medium text-slate-800" title={rawSpecText || undefined}>
-              {image.normalized_product?.trim() || rawSpecText || '—'}
+            <span className={`truncate font-medium ${product ? 'text-slate-800' : 'text-slate-300'}`} title={product || undefined}>
+              {product || EMPTY}
             </span>
           ) : (
             <input
@@ -158,7 +164,7 @@ export function SheetHeaderCard({
               onChange={(e) => onChangeHeader?.(image.id, { normalized_product: e.target.value })}
               placeholder="规范品名/规格"
               title={rawSpecText ? `规格原文：${rawSpecText}` : undefined}
-              className={`h-7 min-w-0 flex-1 rounded border px-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
+              className={`h-7 min-w-0 flex-1 rounded-md border px-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
                 focusedField === 'normalized_product' || focusedField === 'product_spec'
                   ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
                   : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:border-blue-500 focus:bg-white'
@@ -172,10 +178,8 @@ export function SheetHeaderCard({
           <label className="flex items-center gap-1.5">
             <span className="shrink-0 text-slate-500">主单价</span>
             {readOnly ? (
-              <span className="font-semibold text-slate-900 tabular-nums">
-                {image.main_unit_price !== null && image.main_unit_price !== undefined
-                  ? `¥${formatNumber(image.main_unit_price)}`
-                  : '—'}
+              <span className={`font-semibold tabular-nums ${image.main_unit_price == null ? 'text-slate-300' : 'text-slate-900'}`}>
+                {formatUnitPrice(image.main_unit_price)}
               </span>
             ) : (
               <div className="relative flex items-center">
@@ -193,7 +197,7 @@ export function SheetHeaderCard({
                     )
                   }}
                   placeholder="0.00"
-                  className={`h-7 w-20 rounded border pl-5 pr-1.5 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
+                  className={`h-7 w-20 rounded-md border pl-5 pr-1.5 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
                     focusedField === 'main_unit_price'
                       ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
                       : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:border-blue-500 focus:bg-white'
@@ -212,8 +216,7 @@ export function SheetHeaderCard({
                   onApplyMainPrice(image.id, parsedMainPrice)
                 }
               }}
-              title="将主单价同步应用到本单所有主加工行"
-              className="h-7 rounded border border-blue-200 bg-blue-50 px-2 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 cursor-pointer whitespace-nowrap"
+              className="h-7 rounded-md border border-blue-200 bg-blue-50 px-2 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 cursor-pointer whitespace-nowrap"
             >
               同步主单价
             </button>
@@ -231,32 +234,30 @@ export function SheetHeaderCard({
       {/* Row 2: Three-way reconciliation strip */}
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-slate-100 bg-slate-50/80 px-2.5 py-1.5 text-[11px] text-slate-600 tabular-nums">
         <span
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
+          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 ${
             grandMismatch ? 'bg-amber-100 font-medium text-amber-900 ring-1 ring-amber-300' : ''
           }`}
         >
           <span>上表合计</span>
-          <strong className="font-semibold text-slate-900">{formatNumber(upperSum)}</strong>
-          <span className="text-slate-400">vs</span>
+          <strong className={upperSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(upperSum)}</strong>
+          <span className="text-slate-400">·</span>
           <span>底部总计</span>
-          <strong className={grandTotal === null ? 'font-normal text-slate-400' : 'font-semibold text-slate-900'}>
-            {grandTotal === null ? '未写' : formatNumber(grandTotal)}
-          </strong>
+          <strong className={grandTotal === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(grandTotal)}</strong>
         </span>
 
         <span className="h-3 w-px bg-slate-200" />
 
         <span
-          className={`inline-flex items-center gap-2 rounded px-1.5 py-0.5 ${
+          className={`inline-flex items-center gap-2 rounded-md px-1.5 py-0.5 ${
             crossDiff ? 'bg-amber-100 font-medium text-amber-900 ring-1 ring-amber-300' : ''
           }`}
         >
           <span>
-            车毛 <strong className="font-semibold text-slate-900">{formatNumber(chemaoSum)}</strong>
+            车毛 <strong className={chemaoSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(chemaoSum)}</strong>
           </span>
           <span className="text-slate-300">|</span>
           <span>
-            称毛 <strong className="font-semibold text-slate-900">{formatNumber(chengmaoSum)}</strong>
+            称毛 <strong className={chengmaoSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(chengmaoSum)}</strong>
           </span>
         </span>
       </div>
@@ -265,26 +266,21 @@ export function SheetHeaderCard({
       {flags.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {flags.map((flag, idx) => {
-            const label = SHEET_FLAG_LABELS[flag.code] || flag.code
+            const label = SHEET_FLAG_LABELS[flag.code] || { error: '错误', warning: '待确认', info: '提醒' }[flag.severity]
             const isError = flag.severity === 'error'
             const isInfo = flag.severity === 'info'
             const isWarning = flag.severity === 'warning'
             const resolved = Boolean(flag.resolved)
 
             let chipClass = 'border-slate-200 bg-slate-50 text-slate-600'
-            let Icon = Info
             if (resolved) {
               chipClass = 'border-emerald-200 bg-emerald-50/70 text-emerald-700'
-              Icon = Check
             } else if (isError) {
               chipClass = 'border-rose-300 bg-rose-50 text-rose-800'
-              Icon = AlertCircle
             } else if (isWarning) {
               chipClass = 'border-amber-300 bg-amber-50 text-amber-900'
-              Icon = AlertTriangle
             } else if (isInfo) {
-              chipClass = 'border-sky-200 bg-sky-50 text-sky-800'
-              Icon = Info
+              chipClass = 'border-blue-200 bg-blue-50 text-blue-800'
             }
 
             return (
@@ -293,7 +289,6 @@ export function SheetHeaderCard({
                 title={flag.message}
                 className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${chipClass}`}
               >
-                <Icon className="h-3 w-3 shrink-0" />
                 <span className={`font-medium shrink-0 ${resolved ? 'line-through opacity-80' : ''}`}>
                   {label}
                 </span>
@@ -304,23 +299,13 @@ export function SheetHeaderCard({
                   <button
                     type="button"
                     onClick={() => onToggleResolveFlag(image.id, flag.code)}
-                    className={`ml-1 inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                    className={`ml-1 inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                       resolved
                         ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
                         : 'bg-amber-200/80 text-amber-950 hover:bg-amber-300'
                     }`}
                   >
-                    {resolved ? (
-                      <>
-                        <Undo2 className="h-2.5 w-2.5" />
-                        <span>撤销确认</span>
-                      </>
-                    ) : (
-                      <>
-                        <Check className="h-2.5 w-2.5" />
-                        <span>确认无误</span>
-                      </>
-                    )}
+                    {resolved ? '撤销确认' : '确认无误'}
                   </button>
                 )}
               </div>

@@ -1,21 +1,35 @@
 import json
+from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, settings
-from app.models import Submission, SubmissionImage, WorkRecord
+from app.core.config import Settings
+from app.models import (
+    AuditLog,
+    Submission,
+    SubmissionImage,
+    SubmissionReviewEvent,
+    User,
+    WorkRecord,
+)
 from app.schemas import (
     DailyCellOut,
     DateColumnOut,
     FlagItemOut,
     OCRSnapshot,
+    ReviewAnnotation,
+    ReviewEventOut,
     SubmissionDetail,
     SubmissionImageOut,
     ValidationSummary,
     WorkRecordOut,
 )
+from app.services.settings_service import EffectiveConfig, SettingsService
 from app.services.validation import (
     evaluate_submission_with_db,
     parse_json_dict,
@@ -185,15 +199,191 @@ def serialize_record(
     )
 
 
+def _resolve_config(
+    db: Session,
+    config: EffectiveConfig | Settings | None,
+) -> EffectiveConfig:
+    if isinstance(config, EffectiveConfig):
+        return config
+    if isinstance(config, Settings):
+        return SettingsService.from_env_only(config)
+    return SettingsService.get_effective(db)
+
+
+def _sum_record_quantities(records: list[WorkRecord]) -> float | None:
+    vals = [Decimal(str(r.quantity)) for r in records if r.quantity is not None]
+    return float(sum(vals, Decimal(0))) if vals else None
+
+
+def _build_persisted_validation_for_approved(
+    submission: Submission,
+    eff: EffectiveConfig,
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    """Reconstruct ValidationSummary from persisted flags without live recomputation."""
+    images = list(submission.images)
+    records = list(submission.records)
+    records_by_image: dict[int, list[WorkRecord]] = defaultdict(list)
+    for rec in records:
+        if rec.image_id is not None:
+            records_by_image[rec.image_id].append(rec)
+
+    sheet_issues: dict[str, list[dict[str, Any]]] = {}
+    record_issues: dict[str, list[dict[str, Any]]] = {}
+    image_meta_map: dict[int, dict[str, Any]] = {}
+
+    error_count = 0
+    warning_count = 0
+    unresolved_warning_count = 0
+
+    low_conf = eff.ocr_low_confidence_threshold
+    workload_high = eff.workload_high_warning_threshold
+    snapshot_applied = False
+
+    for img in images:
+        if not snapshot_applied and img.config_snapshot_json:
+            snap = parse_json_dict(img.config_snapshot_json)
+            if snap:
+                if "validation.ocr_low_confidence_threshold" in snap:
+                    low_conf = float(snap["validation.ocr_low_confidence_threshold"])
+                if "validation.workload_high_warning_threshold" in snap:
+                    workload_high = float(snap["validation.workload_high_warning_threshold"])
+                snapshot_applied = True
+
+        resolved_sheet_codes = {str(c) for c in parse_json_list(img.resolved_sheet_flags_json)}
+        raw_sheet_flags = [
+            f for f in parse_json_list(img.sheet_flags_json) if isinstance(f, dict)
+        ]
+        out_sheet_flags: list[dict[str, Any]] = []
+        for f in raw_sheet_flags:
+            sev = f.get("severity")
+            code = f.get("code")
+            resolved = bool(sev == "warning" and code in resolved_sheet_codes)
+            out_sheet_flags.append({**f, "resolved": resolved})
+            if sev == "error":
+                error_count += 1
+            elif sev == "warning":
+                warning_count += 1
+                if not resolved:
+                    unresolved_warning_count += 1
+        if out_sheet_flags:
+            sheet_issues[str(img.id)] = out_sheet_flags
+
+        img_recs = records_by_image.get(img.id, [])
+        process_totals = {
+            "upper_sum": _sum_record_quantities([r for r in img_recs if r.section == "upper_main"]),
+            "main_sum": _sum_record_quantities([r for r in img_recs if r.process_type == "main"]),
+            "chemao_sum": _sum_record_quantities([r for r in img_recs if r.process_type == "chemao"]),
+            "chengmao_sum": _sum_record_quantities(
+                [r for r in img_recs if r.process_type == "chengmao"]
+            ),
+        }
+        image_meta_map[img.id] = {
+            "triage_status": img.triage_status or "green",
+            "flags": out_sheet_flags,
+            "date_columns": parse_json_list(img.date_columns_json),
+            "process_totals": process_totals,
+            "resolved_sheet_flags": sorted(resolved_sheet_codes),
+        }
+
+    for rec in records:
+        resolved_rec_codes = {str(c) for c in parse_json_list(rec.resolved_flags_json)}
+        raw_rec_flags = [f for f in parse_json_list(rec.flags_json) if isinstance(f, dict)]
+        out_rec_flags: list[dict[str, Any]] = []
+        for f in raw_rec_flags:
+            sev = f.get("severity")
+            code = f.get("code")
+            resolved = bool(sev == "warning" and code in resolved_rec_codes)
+            out_rec_flags.append({**f, "resolved": resolved})
+            if sev == "error":
+                error_count += 1
+            elif sev == "warning":
+                warning_count += 1
+                if not resolved:
+                    unresolved_warning_count += 1
+        if out_rec_flags:
+            record_issues[str(rec.id)] = out_rec_flags
+
+    validation = {
+        "can_submit": False,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "unresolved_warning_count": unresolved_warning_count,
+        "batch_errors": [],
+        "sheet_issues": sheet_issues,
+        "record_issues": record_issues,
+        "thresholds": {
+            "ocr_low_confidence": low_conf,
+            "workload_high_warning": workload_high,
+        },
+    }
+    return validation, image_meta_map
+
+
+def _load_review_events(db: Session, submission_id: int) -> list[ReviewEventOut]:
+    rows = db.execute(
+        select(SubmissionReviewEvent, User.display_name)
+        .outerjoin(User, SubmissionReviewEvent.actor_id == User.id)
+        .where(SubmissionReviewEvent.submission_id == submission_id)
+        .order_by(SubmissionReviewEvent.created_at.asc(), SubmissionReviewEvent.id.asc())
+    ).all()
+
+    events: list[ReviewEventOut] = []
+    for ev, actor_name in rows:
+        annotations: list[ReviewAnnotation] = []
+        for item in parse_json_list(ev.annotations_json):
+            if isinstance(item, dict):
+                try:
+                    annotations.append(ReviewAnnotation(**item))
+                except (ValidationError, TypeError, ValueError):
+                    pass
+        events.append(
+            ReviewEventOut(
+                id=ev.id,
+                submission_id=ev.submission_id,
+                action=ev.action,  # type: ignore[arg-type]
+                from_status=ev.from_status,
+                to_status=ev.to_status,
+                actor_id=ev.actor_id,
+                actor_name=actor_name or "",
+                comment=ev.comment,
+                annotations=annotations,
+                created_at=ev.created_at,
+            )
+        )
+    return events
+
+
+def load_exported_at_map(db: Session, submission_ids: list[int]) -> dict[int, datetime]:
+    if not submission_ids:
+        return {}
+
+    rows = db.execute(
+        select(AuditLog.resource_id, func.max(AuditLog.created_at))
+        .where(
+            AuditLog.action == "export.submission",
+            AuditLog.resource_id.in_([str(i) for i in submission_ids]),
+        )
+        .group_by(AuditLog.resource_id)
+    )
+    return {int(resource_id): exported_at for resource_id, exported_at in rows}
+
+
 def serialize_submission_detail(
     db: Session,
     submission: Submission,
-    cfg: Settings = settings,
+    config: EffectiveConfig | Settings | None = None,
 ) -> SubmissionDetail:
-    validation, image_meta_map = evaluate_submission_with_db(db, submission, cfg=cfg)
+    eff = _resolve_config(db, config)
+    if submission.status == "approved":
+        validation, image_meta_map = _build_persisted_validation_for_approved(submission, eff)
+    else:
+        validation, image_meta_map = evaluate_submission_with_db(db, submission, config=eff)
+
     images = list(submission.images)
     records = list(submission.records)
     record_issues = validation.get("record_issues", {})
+    review_events = _load_review_events(db, submission.id)
+    exported_at = load_exported_at_map(db, [submission.id]).get(submission.id)
 
     return SubmissionDetail(
         id=submission.id,
@@ -204,16 +394,19 @@ def serialize_submission_detail(
         work_date=submission.work_date,
         remark=submission.remark or "",
         status=submission.status,  # type: ignore[arg-type]
+        version=submission.version,
         reviewer_id=submission.reviewer_id,
         reviewer_name=submission.reviewer.display_name if submission.reviewer else None,
         review_comment=submission.review_comment,
         submitted_at=submission.submitted_at,
         reviewed_at=submission.reviewed_at,
+        exported_at=exported_at,
         created_at=submission.created_at,
         updated_at=submission.updated_at,
         images=[serialize_image(img, image_meta_map.get(img.id)) for img in images],
         records=[
             serialize_record(rec, record_issues.get(str(rec.id), [])) for rec in records
         ],
+        review_events=review_events,
         validation=ValidationSummary(**validation),
     )

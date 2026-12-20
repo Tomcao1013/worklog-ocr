@@ -56,14 +56,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            className={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm shadow-md ${STYLE_MAP[toast.type]}`}
+            className={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm shadow-lg ${STYLE_MAP[toast.type]}`}
           >
             <div className="mt-0.5">{ICON_MAP[toast.type]}</div>
             <p className="flex-1 leading-snug">{toast.message}</p>
             <button
               type="button"
               onClick={() => dismiss(toast.id)}
-              className="rounded p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
+              className="rounded-md p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
               aria-label="关闭提示"
             >
               <X className="h-3.5 w-3.5" />

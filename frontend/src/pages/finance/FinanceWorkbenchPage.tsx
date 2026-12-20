@@ -4,18 +4,23 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
+  History,
   Loader2,
+  Redo2,
+  Undo2,
   UploadCloud,
 } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { financeApi } from '../../api/endpoints'
 import type {
   DailyCell,
+  FinanceSummaryOut,
   ProcessType,
+  ReviewAnnotation,
   SubmissionDetail,
   SubmissionImage,
   SubmissionImageUpdatePayload,
@@ -37,16 +42,48 @@ import { Modal } from '../../components/ui/Modal'
 import { useToast } from '../../components/ui/Toast'
 import { ImageViewer } from '../../components/workbench/ImageViewer'
 import { RecordTable, type FocusField, type FocusTarget } from '../../components/workbench/RecordTable'
+import { formatAnnotationPrefix, ReviewTimeline } from '../../components/workbench/ReviewTimeline'
 import { SheetHeaderCard } from '../../components/workbench/SheetHeaderCard'
+import { ShortcutHelp } from '../../components/workbench/ShortcutHelp'
 import {
   ValidationBar,
   type AdminRecordFilter,
   type ViewScope,
 } from '../../components/workbench/ValidationBar'
 import { useAuth } from '../../stores/auth'
-import { formatDateTime, formatNumber, formatTimeHM, STATUS_META, todayIsoDate } from '../../utils/format'
+import {
+  EMPTY,
+  formatDateTime,
+  formatMoney,
+  formatNumber,
+  formatTimeHM,
+  formatUnitPrice,
+  formatWait,
+  formatWorkDate,
+  hoursSince,
+  STATUS_META,
+  todayIsoDate,
+} from '../../utils/format'
+import { bindIssueShortcuts, isDialogOpen, isEditableKeyboardTarget } from '../../utils/keyboard'
+import {
+  createEmptyHistory,
+  pushHistory,
+  redoHistory,
+  undoHistory,
+  type HistoryStack,
+} from '../../utils/workbenchHistory'
 
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
+
+interface WorkbenchSnapshot {
+  records: WorkRecord[]
+  images: SubmissionImage[]
+  workDate: string
+  remark: string
+}
+
+const OCR_TIMEOUT_MS = 120_000
+const PENDING_REVIEW_POLL_MS = 15_000
 
 let tempImageIdCounter = -1
 let tempRecordIdCounter = -1
@@ -73,9 +110,8 @@ function isOcrActive(status: SubmissionImage['ocr_status']): boolean {
   return status === 'pending' || status === 'processing'
 }
 
-function mapIssueFieldToFocusField(issue: IssueTarget): FocusField | undefined {
-  if (issue.code === 'ROW_SUM_MISMATCH') return 'daily_cells'
-  switch (issue.field) {
+function mapFieldNameToFocusField(field?: string | null): FocusField | undefined {
+  switch (field) {
     case 'staff_code':
     case 'emp_label_raw':
       return 'staff_code'
@@ -94,6 +130,11 @@ function mapIssueFieldToFocusField(issue: IssueTarget): FocusField | undefined {
   }
 }
 
+function mapIssueFieldToFocusField(issue: IssueTarget): FocusField | undefined {
+  if (issue.code === 'ROW_SUM_MISMATCH') return 'daily_cells'
+  return mapFieldNameToFocusField(issue.field)
+}
+
 function recordHasFlagIssue(record: WorkRecord): boolean {
   return (record.flags || []).some((f) => f.severity === 'error' || f.severity === 'warning')
 }
@@ -103,6 +144,7 @@ function buildSavePayload(
   remark: string,
   images: SubmissionImage[],
   records: WorkRecord[],
+  version: number,
 ) {
   const imageUpdates: SubmissionImageUpdatePayload[] = images
     .filter((img) => img.id > 0)
@@ -149,6 +191,7 @@ function buildSavePayload(
   return {
     work_date: workDate,
     remark,
+    version,
     images: imageUpdates,
     records: recordUpdates,
   }
@@ -158,7 +201,7 @@ export function FinanceWorkbenchPage() {
   const { id } = useParams<{ id?: string }>()
   const navigate = useNavigate()
   const { showToast } = useToast()
-  const { badgeCount, refreshBadgeCount } = useAuth()
+  const { refreshBadgeCount } = useAuth()
 
   const submissionId = id ? Number(id) : null
 
@@ -176,16 +219,24 @@ export function FinanceWorkbenchPage() {
   const [images, setImages] = useState<SubmissionImage[]>([])
   const [records, setRecords] = useState<WorkRecord[]>([])
   const [activeImageId, setActiveImageId] = useState<number | null>(null)
+  const [selectedRecordId, setSelectedRecordId] = useState<number | null>(null)
+  const [flashSeq, setFlashSeq] = useState(0)
   const [scope, setScope] = useState<ViewScope>('current')
   const [onlyIssues, setOnlyIssues] = useState(false)
   const [readonlyFilter, setReadonlyFilter] = useState<AdminRecordFilter>('all')
   const [rejectionCollapsed, setRejectionCollapsed] = useState(false)
+  const [timelineOpen, setTimelineOpen] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const [exporting, setExporting] = useState(false)
   const [reprocessingImageId, setReprocessingImageId] = useState<number | null>(null)
+  const [timedOutImageIds, setTimedOutImageIds] = useState<Set<number>>(() => new Set())
 
-  // Save, focus & submit state
+  // Save, conflict, history, focus & submit state
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null)
+  const [conflictError, setConflictError] = useState<string | null>(null)
+  const [resolvingConflict, setResolvingConflict] = useState(false)
+  const [history, setHistory] = useState<HistoryStack<WorkbenchSnapshot>>(createEmptyHistory)
   const [submitModalOpen, setSubmitModalOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null)
@@ -202,6 +253,8 @@ export function FinanceWorkbenchPage() {
   const saveStateRef = useRef<SaveState>('idle')
   const saveTimerRef = useRef<number | null>(null)
   const pollingInFlightRef = useRef(false)
+  const pendingReviewPollInFlightRef = useRef(false)
+  const ocrPendingSinceRef = useRef<Map<number, number>>(new Map())
   const skipNextLoadIdRef = useRef<number | null>(null)
   const optimisticUrlsRef = useRef<string[]>([])
 
@@ -248,11 +301,35 @@ export function FinanceWorkbenchPage() {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
+    // Flush dirty edits for the previous submission before switching to a different ID
+    const prevSub = submissionRef.current
+    if (
+      dirtyRef.current &&
+      prevSub &&
+      prevSub.id !== submissionId &&
+      (prevSub.status === 'draft' || prevSub.status === 'rejected')
+    ) {
+      const payload = buildSavePayload(
+        workDateRef.current,
+        remarkRef.current,
+        imagesRef.current,
+        recordsRef.current,
+        prevSub.version,
+      )
+      void financeApi.updateSubmission(prevSub.id, payload).catch(() => {})
+    }
+
     dirtyRef.current = false
     setSaveState('idle')
+    setConflictError(null)
+    setHistory(createEmptyHistory())
+    ocrPendingSinceRef.current.clear()
+    setTimedOutImageIds(new Set())
     setActiveIssueIndex(-1)
     setFocusTarget(null)
+    setSelectedRecordId(null)
     setFocusedSheetField(null)
+    setTimelineOpen(false)
 
     if (!submissionId) {
       submissionRef.current = null
@@ -266,7 +343,6 @@ export function FinanceWorkbenchPage() {
       setOnlyIssues(false)
       setReadonlyFilter('all')
       setLoading(false)
-      void refreshBadgeCount()
       return
     }
 
@@ -299,9 +375,41 @@ export function FinanceWorkbenchPage() {
     return () => {
       cancelled = true
     }
-  }, [submissionId, applySubmissionDetail, navigate, showToast, refreshBadgeCount])
+  }, [submissionId, applySubmissionDetail, navigate, showToast])
+
+  // Track first-seen timestamps for active OCR images & prune settled ones
+  useEffect(() => {
+    const now = Date.now()
+    const activeIds = new Set<number>()
+    for (const img of images) {
+      if (img.id > 0 && isOcrActive(img.ocr_status)) {
+        activeIds.add(img.id)
+        if (!ocrPendingSinceRef.current.has(img.id)) {
+          ocrPendingSinceRef.current.set(img.id, now)
+        }
+      }
+    }
+    for (const idKey of Array.from(ocrPendingSinceRef.current.keys())) {
+      if (!activeIds.has(idKey)) {
+        ocrPendingSinceRef.current.delete(idKey)
+      }
+    }
+    setTimedOutImageIds((prev) => {
+      let changed = false
+      const next = new Set<number>()
+      for (const idKey of prev) {
+        if (activeIds.has(idKey)) {
+          next.add(idKey)
+        } else {
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [images])
 
   // Poll every 1500ms while any persisted image has ocr_status pending | processing
+  // Pauses when document.hidden is true; immediately polls when tab becomes visible; flags >= 120s timeouts.
   const hasPendingOcr = useMemo(
     () => images.some((img) => img.id > 0 && isOcrActive(img.ocr_status)),
     [images],
@@ -312,8 +420,32 @@ export function FinanceWorkbenchPage() {
     if (!subId || !hasPendingOcr || uploading) return
 
     let cancelled = false
+    const checkOcrTimeouts = () => {
+      const now = Date.now()
+      const newlyTimedOut: number[] = []
+      for (const [imgId, since] of ocrPendingSinceRef.current.entries()) {
+        if (now - since >= OCR_TIMEOUT_MS) {
+          newlyTimedOut.push(imgId)
+        }
+      }
+      if (newlyTimedOut.length > 0) {
+        setTimedOutImageIds((prev) => {
+          let changed = false
+          const next = new Set(prev)
+          for (const imgId of newlyTimedOut) {
+            if (!next.has(imgId)) {
+              next.add(imgId)
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      }
+    }
+
     const poll = async () => {
-      if (cancelled || pollingInFlightRef.current) return
+      if (cancelled || document.hidden || pollingInFlightRef.current) return
+      checkOcrTimeouts()
       pollingInFlightRef.current = true
       try {
         const latest = await financeApi.getSubmission(subId)
@@ -373,15 +505,70 @@ export function FinanceWorkbenchPage() {
       }
     }
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void poll()
+      }
+    }
+
     const timer = window.setInterval(() => {
       void poll()
     }, 1500)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
       cancelled = true
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [submission?.id, hasPendingOcr, uploading, applySubmissionDetail])
+
+  // Lightweight 15s polling + window focus refresh while submission is pending_review
+  const submissionStatus = submission?.status
+  useEffect(() => {
+    const subId = submission?.id
+    if (!subId || submissionStatus !== 'pending_review') return
+
+    let cancelled = false
+    const refreshStatus = async () => {
+      if (cancelled || document.hidden || pendingReviewPollInFlightRef.current) return
+      pendingReviewPollInFlightRef.current = true
+      try {
+        const latest = await financeApi.getSubmission(subId)
+        if (cancelled || submissionRef.current?.id !== subId) return
+        if (latest.status !== submissionRef.current?.status || latest.version !== submissionRef.current?.version) {
+          applySubmissionDetail(latest, true)
+          void refreshBadgeCount()
+        }
+      } catch {
+        // Ignore transient errors
+      } finally {
+        pendingReviewPollInFlightRef.current = false
+      }
+    }
+
+    const handleFocus = () => {
+      void refreshStatus()
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshStatus()
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      void refreshStatus()
+    }, PENDING_REVIEW_POLL_MS)
+    window.addEventListener('focus', handleFocus)
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', handleFocus)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [submission?.id, submissionStatus, applySubmissionDetail, refreshBadgeCount])
 
   // Save handler with optional synchronous state overrides
   const saveNow = useCallback(
@@ -392,6 +579,7 @@ export function FinanceWorkbenchPage() {
         remark?: string
         images?: SubmissionImage[]
         records?: WorkRecord[]
+        version?: number
       },
     ): Promise<SubmissionDetail | null> => {
       const currentSub = submissionRef.current
@@ -408,21 +596,33 @@ export function FinanceWorkbenchPage() {
       const nextRemark = overrides?.remark ?? remarkRef.current
       const nextImages = overrides?.images ?? imagesRef.current
       const nextRecords = overrides?.records ?? recordsRef.current
+      const nextVersion = overrides?.version ?? currentSub.version
 
       setSaveState('saving')
       saveStateRef.current = 'saving'
 
       try {
-        const payload = buildSavePayload(nextWorkDate, nextRemark, nextImages, nextRecords)
+        const payload = buildSavePayload(nextWorkDate, nextRemark, nextImages, nextRecords, nextVersion)
         const updated = await financeApi.updateSubmission(currentSub.id, payload)
         dirtyRef.current = false
+        setConflictError(null)
         setSaveState('saved')
         saveStateRef.current = 'saved'
         setLastSavedAt(new Date())
         applySubmissionDetail(updated, true)
-        if (!silent) showToast('草稿已保存并重新校验', 'success')
+        if (!silent) showToast('草稿已保存', 'success')
         return updated
       } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          // Optimistic lock conflict: preserve local edits and show conflict banner
+          setConflictError('单据已在其他窗口修改。')
+          setSaveState('error')
+          saveStateRef.current = 'error'
+          if (!silent) {
+            showToast('保存冲突，请重新加载或覆盖重试', 'warning')
+          }
+          return null
+        }
         setSaveState('error')
         saveStateRef.current = 'error'
         if (!silent) {
@@ -433,6 +633,77 @@ export function FinanceWorkbenchPage() {
     },
     [uploading, applySubmissionDetail, showToast],
   )
+
+  const flushSave = useCallback(async (): Promise<SubmissionDetail | null> => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    const currentSub = submissionRef.current
+    if (!currentSub) return null
+    const editable = currentSub.status === 'draft' || currentSub.status === 'rejected'
+    if (!dirtyRef.current || !editable) return currentSub
+    return saveNow(true)
+  }, [saveNow])
+
+  const handleReloadLatestAfterConflict = useCallback(async () => {
+    const currentSub = submissionRef.current
+    if (!currentSub || resolvingConflict) return
+    setResolvingConflict(true)
+    try {
+      const latest = await financeApi.getSubmission(currentSub.id)
+      dirtyRef.current = false
+      setConflictError(null)
+      setSaveState('idle')
+      saveStateRef.current = 'idle'
+      setHistory(createEmptyHistory())
+      applySubmissionDetail(latest, true)
+      showToast('已重新加载最新版本', 'info')
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : '重新加载失败', 'error')
+    } finally {
+      setResolvingConflict(false)
+    }
+  }, [resolvingConflict, applySubmissionDetail, showToast])
+
+  const handleOverwriteRetryAfterConflict = useCallback(async () => {
+    const currentSub = submissionRef.current
+    if (!currentSub || resolvingConflict) return
+    setResolvingConflict(true)
+    try {
+      const latest = await financeApi.getSubmission(currentSub.id)
+      const mergedSub = { ...currentSub, version: latest.version }
+      submissionRef.current = mergedSub
+      setSubmission(mergedSub)
+      const saved = await saveNow(false, { version: latest.version })
+      if (saved) {
+        setConflictError(null)
+      }
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : '覆盖重试失败', 'error')
+    } finally {
+      setResolvingConflict(false)
+    }
+  }, [resolvingConflict, saveNow, showToast])
+
+  const handleNavigateBack = useCallback(async () => {
+    await flushSave()
+    navigate('/finance/submissions')
+  }, [flushSave, navigate])
+
+  const handleExportApproved = useCallback(async () => {
+    const currentSub = submissionRef.current
+    if (!currentSub || exporting) return
+    setExporting(true)
+    try {
+      await financeApi.exportSubmission(currentSub.id, 'xlsx', currentSub.submission_no)
+      showToast('工资单导出成功', 'success')
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : '导出工资单失败', 'error')
+    } finally {
+      setExporting(false)
+    }
+  }, [exporting, showToast])
 
   const scheduleAutoSave = useCallback(() => {
     const currentSub = submissionRef.current
@@ -448,6 +719,83 @@ export function FinanceWorkbenchPage() {
       void saveNow(true)
     }, 1500)
   }, [saveNow])
+
+  const captureSnapshot = useCallback(
+    (): WorkbenchSnapshot => ({
+      records: recordsRef.current,
+      images: imagesRef.current,
+      workDate: workDateRef.current,
+      remark: remarkRef.current,
+    }),
+    [],
+  )
+
+  const recordHistoryBeforeEdit = useCallback(
+    (coalesceKey?: string) => {
+      const snap = captureSnapshot()
+      setHistory((prev) => pushHistory(prev, snap, coalesceKey))
+    },
+    [captureSnapshot],
+  )
+
+  const applySnapshot = useCallback(
+    (snap: WorkbenchSnapshot) => {
+      recordsRef.current = snap.records
+      imagesRef.current = snap.images
+      workDateRef.current = snap.workDate
+      remarkRef.current = snap.remark
+      setRecords(snap.records)
+      setImages(snap.images)
+      setWorkDate(snap.workDate)
+      setRemark(snap.remark)
+      scheduleAutoSave()
+    },
+    [scheduleAutoSave],
+  )
+
+  const handleUndo = useCallback(() => {
+    if (!isEditable || uploading) return
+    setHistory((prev) => {
+      const result = undoHistory(prev, captureSnapshot())
+      if (!result) return prev
+      applySnapshot(result.snapshot)
+      return result.stack
+    })
+  }, [isEditable, uploading, captureSnapshot, applySnapshot])
+
+  const handleRedo = useCallback(() => {
+    if (!isEditable || uploading) return
+    setHistory((prev) => {
+      const result = redoHistory(prev, captureSnapshot())
+      if (!result) return prev
+      applySnapshot(result.snapshot)
+      return result.stack
+    })
+  }, [isEditable, uploading, captureSnapshot, applySnapshot])
+
+  // Keyboard shortcuts: Ctrl/Cmd+Z (undo), Shift+Ctrl/Cmd+Z or Ctrl+Y (redo)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isEditable || uploading || submitModalOpen) return
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      if (isDialogOpen() || isEditableKeyboardTarget(e.target)) return
+
+      const key = e.key.toLowerCase()
+      if (key === 'z' && !e.shiftKey) {
+        if (history.past.length > 0) {
+          e.preventDefault()
+          handleUndo()
+        }
+      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+        if (history.future.length > 0) {
+          e.preventDefault()
+          handleRedo()
+        }
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [isEditable, uploading, submitModalOpen, history.past.length, history.future.length, handleUndo, handleRedo])
 
   // Clear debounce timer on unmount
   useEffect(() => {
@@ -539,17 +887,32 @@ export function FinanceWorkbenchPage() {
     [visibleRecords],
   )
 
+  const focusImage = useCallback((imageId: number | null) => {
+    if (imageId !== null && imageId !== activeImageId) {
+      setActiveImageId(imageId)
+      setFlashSeq((seq) => seq + 1)
+    }
+  }, [activeImageId])
+
+  const handleRowFocus = (recordId: number, imageId: number | null) => {
+    setSelectedRecordId(recordId)
+    if (focusTarget && focusTarget.recordId !== recordId) setFocusTarget(null)
+    setFocusedSheetField(null)
+    focusImage(imageId)
+  }
+
   // Jump to an IssueTarget across images, sheet headers, and record cells
   const navigateToIssue = useCallback(
     (issue: IssueTarget) => {
-      if (issue.imageId !== null && issue.imageId !== activeImageId) {
-        setActiveImageId(issue.imageId)
-      }
+      focusImage(issue.imageId)
+      setSelectedRecordId(issue.recordId ?? null)
       if (issue.kind === 'sheet') {
         setScope('current')
         setFocusTarget(null)
         setFocusedSheetField(issue.field)
       } else if (issue.recordId !== undefined) {
+        if (issue.imageId === null) setScope('all')
+        if (readonlyFilter === 'edited') setReadonlyFilter('all')
         setFocusedSheetField(null)
         setFocusTarget({
           recordId: issue.recordId,
@@ -558,7 +921,7 @@ export function FinanceWorkbenchPage() {
         })
       }
     },
-    [activeImageId],
+    [focusImage, readonlyFilter],
   )
 
   const handleNextIssue = useCallback(() => {
@@ -575,6 +938,8 @@ export function FinanceWorkbenchPage() {
     setActiveIssueIndex(prevIdx)
     navigateToIssue(navigationIssues[prevIdx])
   }, [navigationIssues, activeIssueIndex, navigateToIssue])
+
+  useEffect(() => bindIssueShortcuts(handleNextIssue, handlePrevIssue), [handleNextIssue, handlePrevIssue])
 
   // Upload files (empty-state draft creation or appending to existing submission)
   const handleFilesSelected = useCallback(
@@ -597,8 +962,8 @@ export function FinanceWorkbenchPage() {
           skipNextLoadIdRef.current = targetSub.id
           applySubmissionDetail(targetSub, false)
           navigate(`/finance/workbench/${targetSub.id}`, { replace: true })
-        } else if (dirtyRef.current) {
-          await saveNow(true)
+        } else {
+          await flushSave()
         }
 
         // Optimistic preview placeholders
@@ -645,11 +1010,11 @@ export function FinanceWorkbenchPage() {
           .filter((img) => img.ocr_status === 'failed').length
 
         if (pendingCount > 0) {
-          showToast(`已上传 ${validFiles.length} 张原图，正在后台识别中...`, 'info')
+          showToast(`已上传 ${formatNumber(validFiles.length)} 张原图，识别中…`, 'info')
         } else if (failedCount > 0) {
-          showToast(`已上传 ${validFiles.length} 张，其中 ${failedCount} 张识别失败`, 'warning')
+          showToast(`已上传 ${formatNumber(validFiles.length)} 张，其中 ${formatNumber(failedCount)} 张识别失败`, 'warning')
         } else {
-          showToast(`已上传 ${validFiles.length} 张原图并完成识别`, 'success')
+          showToast(`已上传 ${formatNumber(validFiles.length)} 张原图并完成识别`, 'success')
         }
         setLastSavedAt(new Date())
         setSaveState('saved')
@@ -675,7 +1040,7 @@ export function FinanceWorkbenchPage() {
       uploading,
       navigate,
       showToast,
-      saveNow,
+      flushSave,
       clearOptimisticUrls,
       applySubmissionDetail,
     ],
@@ -721,17 +1086,26 @@ export function FinanceWorkbenchPage() {
   const handleReprocessImage = async (imageId: number) => {
     if (!submission || !isEditable || reprocessingImageId !== null) return
     if (dirtyRef.current) {
-      const saved = await saveNow(true)
+      const saved = await flushSave()
       if (!saved) {
         showToast('保存当前修改失败，请先重试保存', 'error')
         return
       }
     }
+    // Reset timeout state & pending-since timestamp for this image
+    ocrPendingSinceRef.current.set(imageId, Date.now())
+    setTimedOutImageIds((prev) => {
+      if (!prev.has(imageId)) return prev
+      const next = new Set(prev)
+      next.delete(imageId)
+      return next
+    })
+
     setReprocessingImageId(imageId)
     try {
       const updated = await financeApi.reprocessImage(submission.id, imageId)
       applySubmissionDetail(updated, true)
-      showToast('已提交重新识别任务，请稍候...', 'info')
+      showToast('已重新识别', 'info')
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '重新识别请求失败', 'error')
     } finally {
@@ -739,11 +1113,39 @@ export function FinanceWorkbenchPage() {
     }
   }
 
+  // Focus a structured review annotation (from rejection banner or ReviewTimeline)
+  const handleFocusAnnotation = useCallback(
+    (ann: ReviewAnnotation) => {
+      const record = recordsRef.current.find((row) => row.id === ann.record_id)
+      const imageId = record?.image_id ?? ann.image_id ?? null
+      focusImage(imageId)
+      setSelectedRecordId(ann.record_id ?? null)
+      if (ann.record_id != null) {
+        if (imageId === null) setScope('all')
+        setOnlyIssues(false)
+        setReadonlyFilter('all')
+        setFocusedSheetField(null)
+        setFocusTarget({
+          recordId: ann.record_id,
+          field: mapFieldNameToFocusField(ann.field),
+          seq: Date.now(),
+        })
+      } else {
+        setScope('current')
+        setFocusTarget(null)
+        setFocusedSheetField(ann.field ?? null)
+      }
+    },
+    [focusImage],
+  )
+
   // SheetHeaderCard callbacks
   const handleChangeHeader = (
     imageId: number,
     patch: Partial<Pick<SubmissionImage, 'sheet_no' | 'normalized_product' | 'main_unit_price'>>,
   ) => {
+    const fieldKey = Object.keys(patch).sort().join(',')
+    recordHistoryBeforeEdit(`sheet:${imageId}:${fieldKey}`)
     const nextImages = imagesRef.current.map((img) =>
       img.id === imageId ? { ...img, ...patch } : img,
     )
@@ -753,6 +1155,7 @@ export function FinanceWorkbenchPage() {
   }
 
   const handleApplyMainPrice = (imageId: number, price: number) => {
+    recordHistoryBeforeEdit()
     const nextImages = imagesRef.current.map((img) =>
       img.id === imageId ? { ...img, main_unit_price: price } : img,
     )
@@ -777,8 +1180,8 @@ export function FinanceWorkbenchPage() {
       if (ok) {
         showToast(
           affected > 0
-            ? `已将主单价 ¥${formatNumber(price)} 同步至本单 ${affected} 条主加工行`
-            : `已保存主单价 ¥${formatNumber(price)}`,
+            ? `已将主单价 ${formatUnitPrice(price)} 应用到 ${formatNumber(affected)} 条主加工明细`
+            : `已保存主单价 ${formatUnitPrice(price)}`,
           'success',
         )
       }
@@ -805,6 +1208,8 @@ export function FinanceWorkbenchPage() {
 
   // RecordTable callbacks
   const handleUpdateRecord = (recordId: number, patch: Partial<WorkRecord>) => {
+    const fieldKey = Object.keys(patch).sort().join(',')
+    recordHistoryBeforeEdit(`record:${recordId}:${fieldKey}`)
     const nextRecords = recordsRef.current.map((rec) => {
       if (rec.id !== recordId) return rec
       const next: WorkRecord = { ...rec, ...patch }
@@ -818,6 +1223,7 @@ export function FinanceWorkbenchPage() {
   }
 
   const handleUpdateDailyCell = (recordId: number, colIndex: number, value: number | null) => {
+    recordHistoryBeforeEdit(`record:${recordId}:cell:${colIndex}`)
     const nextRecords = recordsRef.current.map((rec) => {
       if (rec.id !== recordId) return rec
       const existing = rec.daily_cells || []
@@ -877,6 +1283,7 @@ export function FinanceWorkbenchPage() {
   }
 
   const handleRevertRecord = (recordId: number) => {
+    recordHistoryBeforeEdit()
     const nextRecords = recordsRef.current.map((rec) => {
       if (rec.id !== recordId || !rec.ocr_snapshot) return rec
       const snap = rec.ocr_snapshot
@@ -899,6 +1306,7 @@ export function FinanceWorkbenchPage() {
   }
 
   const handleDeleteRecord = (recordId: number) => {
+    recordHistoryBeforeEdit()
     const nextRecords = recordsRef.current.filter((r) => r.id !== recordId)
     recordsRef.current = nextRecords
     setRecords(nextRecords)
@@ -907,6 +1315,7 @@ export function FinanceWorkbenchPage() {
 
   const handleAddRecord = (processType: ProcessType = 'main') => {
     if (!submission) return
+    recordHistoryBeforeEdit()
     const targetImg =
       (activeImage && activeImage.id > 0 ? activeImage : images.find((i) => i.id > 0)) || null
     const defaultSpec =
@@ -953,11 +1362,13 @@ export function FinanceWorkbenchPage() {
     recordsRef.current = nextRecords
     setRecords(nextRecords)
     setFocusedSheetField(null)
+    setSelectedRecordId(newId)
     setFocusTarget({ recordId: newId, field: 'staff_code', seq: Date.now() })
     scheduleAutoSave()
   }
 
   const handleVerifyAll = () => {
+    recordHistoryBeforeEdit()
     const visibleIds = new Set(visibleRecords.map((r) => r.id))
     const targetValue = !(visibleRecords.length > 0 && verifiedVisibleCount === visibleRecords.length)
     const nextRecords = recordsRef.current.map((r) =>
@@ -990,7 +1401,7 @@ export function FinanceWorkbenchPage() {
     if (!latestValidation.can_submit) {
       const batchMsg = latestValidation.batch_errors[0]?.message
       showToast(
-        batchMsg || `还有 ${latestValidation.error_count} 处红灯阻断错误未修正，已为您定位第一处`,
+        batchMsg || `还有 ${formatNumber(latestValidation.error_count)} 处错误`,
         'error',
       )
       const issues = collectNavigationIssues(latestDetail)
@@ -1014,7 +1425,7 @@ export function FinanceWorkbenchPage() {
       dirtyRef.current = false
       setSaveState('idle')
       setSubmitModalOpen(false)
-      showToast('提交成功，已进入管理员复验队列', 'success')
+      showToast('已提交复核', 'success')
       void refreshBadgeCount()
     } catch (err) {
       if (err instanceof ApiError) {
@@ -1059,13 +1470,15 @@ export function FinanceWorkbenchPage() {
       if (!r.is_verified) unverifiedCount++
     }
 
-    const unresolvedSheetWarnings: string[] = []
+    const unresolvedSheetWarnings: { sheetNo: string | null; filename: string; message: string }[] = []
     for (const img of images) {
       for (const f of img.flags || []) {
         if (f.severity === 'warning' && !f.resolved) {
-          unresolvedSheetWarnings.push(
-            `${img.sheet_no ? `No.${img.sheet_no}` : img.original_filename}：${f.message}`,
-          )
+          unresolvedSheetWarnings.push({
+            sheetNo: img.sheet_no ?? null,
+            filename: img.original_filename,
+            message: f.message,
+          })
         }
       }
     }
@@ -1081,29 +1494,11 @@ export function FinanceWorkbenchPage() {
     }
   }, [images, records])
 
-  // ===== State A: Empty workbench (no submission loaded) =====
+  // ===== State A: Finance home =====
   if (!submissionId && !submission) {
     return (
-      <div className="mx-auto flex min-h-[calc(100vh-56px)] max-w-4xl flex-col px-6 py-8">
-        {badgeCount > 0 && (
-          <div className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            <div className="flex items-center gap-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
-              <span>
-                你有 <strong className="font-semibold tabular-nums">{badgeCount}</strong> 笔单据被退回修改
-              </span>
-            </div>
-            <Link
-              to="/finance/submissions?status=rejected"
-              className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-700"
-            >
-              <span>立即查看</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-        )}
-
-        <div className="mb-6 flex flex-wrap items-center justify-center gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-2xs">
+      <div className="mx-auto flex max-w-4xl flex-col gap-3 px-6 py-5">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border border-slate-200 bg-white px-5 py-3">
           <div className="flex items-center gap-2">
             <label htmlFor="draft-date" className="text-xs font-medium text-slate-600">
               记账日期
@@ -1113,10 +1508,10 @@ export function FinanceWorkbenchPage() {
               type="date"
               value={draftDate}
               onChange={(e) => setDraftDate(e.target.value)}
-              className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              className="h-8 rounded-md border border-slate-200 bg-slate-50 px-2.5 text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             />
           </div>
-          <div className="flex min-w-[260px] flex-1 max-w-md items-center gap-2">
+          <div className="flex min-w-[260px] flex-1 items-center gap-2">
             <label htmlFor="draft-remark" className="text-xs font-medium text-slate-600 whitespace-nowrap">
               批次备注
             </label>
@@ -1125,13 +1520,13 @@ export function FinanceWorkbenchPage() {
               type="text"
               value={draftRemark}
               onChange={(e) => setDraftRemark(e.target.value)}
-              placeholder="可补充车间、班次或特殊说明（选填）"
-              className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              placeholder="车间、班次或特殊说明（选填）"
+              className="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             />
           </div>
         </div>
 
-        <div className="flex flex-1 items-center justify-center pb-12">
+        <div>
           <input
             ref={emptyFileInputRef}
             type="file"
@@ -1149,7 +1544,10 @@ export function FinanceWorkbenchPage() {
             tabIndex={0}
             onClick={() => emptyFileInputRef.current?.click()}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') emptyFileInputRef.current?.click()
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                emptyFileInputRef.current?.click()
+              }
             }}
             onDragOver={(e) => {
               e.preventDefault()
@@ -1162,25 +1560,23 @@ export function FinanceWorkbenchPage() {
               const files = Array.from(e.dataTransfer.files || [])
               if (files.length > 0) void handleFilesSelected(files)
             }}
-            className={`flex w-full max-w-2xl flex-col items-center justify-center rounded-2xl border-2 border-dashed px-8 py-20 text-center transition-all cursor-pointer ${
+            className={`flex w-full cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-10 text-center transition-colors ${
               isDragging
-                ? 'border-blue-500 bg-blue-50/60 scale-[1.01]'
-                : 'border-slate-300 bg-white hover:border-blue-400 hover:bg-slate-50/70'
+                ? 'border-blue-500 bg-blue-50'
+                : 'border-slate-300 bg-white hover:border-blue-400 hover:bg-blue-50/40'
             }`}
           >
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
-              <UploadCloud className="h-7 w-7" />
-            </div>
-            <p className="text-base font-semibold text-slate-800">点击选择或拖拽车间产量单图片到此处</p>
+            <p className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+              <UploadCloud className="h-5 w-5 text-blue-600" />
+              点击选择或拖入车间产量单图片
+            </p>
             <p className="mt-2 text-xs text-slate-500">
-              支持 JPG / PNG / WEBP，一次可上传多张；支持自动转正与红字单价识别，也可{' '}
-              <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
-                Ctrl/Cmd + V
-              </kbd>{' '}
-              直接粘贴截图
+              JPG / PNG / WEBP，可多选，可粘贴截图（Ctrl/⌘ + V）
             </p>
           </div>
         </div>
+
+        <FinanceHomeSummary />
       </div>
     )
   }
@@ -1190,7 +1586,7 @@ export function FinanceWorkbenchPage() {
     return (
       <div className="flex h-[calc(100vh-56px)] items-center justify-center gap-2 text-sm text-slate-500">
         <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-        <span>正在加载工作台...</span>
+        <span>正在加载工作台…</span>
       </div>
     )
   }
@@ -1203,22 +1599,32 @@ export function FinanceWorkbenchPage() {
       !isOcrActive(activeImage.ocr_status),
   )
 
+  const reviewEvents = submission.review_events || []
+  const latestRejectAnnotations: ReviewAnnotation[] = (() => {
+    for (let i = reviewEvents.length - 1; i >= 0; i--) {
+      if (reviewEvents[i].action === 'reject') {
+        return reviewEvents[i].annotations || []
+      }
+    }
+    return []
+  })()
+
   return (
-    <NarrowScreenGuard backLabel="返回我的提交" onBack={() => navigate('/finance/submissions')}>
+    <NarrowScreenGuard backLabel="返回我的提交" onBack={() => void handleNavigateBack()}>
       <div className="flex h-[calc(100vh-56px)] w-full flex-col overflow-hidden">
         {/* 52px context action bar */}
         <div className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
-              onClick={() => navigate('/finance/submissions')}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+              onClick={() => void handleNavigateBack()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>返回</span>
             </button>
             <span className="h-4 w-px bg-slate-200" />
-            <span className="text-sm font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+            <span className="truncate font-mono tabular-nums text-sm font-semibold text-slate-900" title={submission.submission_no}>
               {submission.submission_no}
             </span>
             <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
@@ -1228,29 +1634,33 @@ export function FinanceWorkbenchPage() {
                 <input
                   type="date"
                   value={workDate}
+                  disabled={uploading}
                   onChange={(e) => {
+                    recordHistoryBeforeEdit('meta:workDate')
                     workDateRef.current = e.target.value
                     setWorkDate(e.target.value)
                     scheduleAutoSave()
                   }}
                   aria-label="记账日期"
-                  className="ml-1 h-7 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 tabular-nums focus:border-blue-500 focus:bg-white focus:outline-none"
+                  className="ml-1 h-7 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 tabular-nums focus:border-blue-500 focus:bg-white focus:outline-none disabled:opacity-50"
                 />
                 <input
                   type="text"
                   value={remark}
+                  disabled={uploading}
                   onChange={(e) => {
+                    recordHistoryBeforeEdit('meta:remark')
                     remarkRef.current = e.target.value
                     setRemark(e.target.value)
                     scheduleAutoSave()
                   }}
                   placeholder="批次备注（选填）"
-                  className="h-7 w-44 min-w-0 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none xl:w-64"
+                  className="h-7 w-44 min-w-0 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none disabled:opacity-50 xl:w-64"
                 />
               </>
             ) : (
               <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500">
-                <span className="tabular-nums">日期 {submission.work_date}</span>
+                <span className="whitespace-nowrap tabular-nums">日期 {formatWorkDate(submission.work_date, 'full')}</span>
                 {submission.remark && (
                   <span className="truncate max-w-xs" title={submission.remark}>
                     · {submission.remark}
@@ -1260,20 +1670,63 @@ export function FinanceWorkbenchPage() {
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
             {hasPendingOcr && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700">
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>识别中...</span>
+                <span>识别中…</span>
               </span>
             )}
+            {reviewEvents.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setTimelineOpen((v) => !v)}
+                title="审核记录"
+                aria-label={`审核记录 (${formatNumber(reviewEvents.length)})`}
+                aria-expanded={timelineOpen}
+                className="max-xl:px-2"
+              >
+                <History className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">审核记录 ({formatNumber(reviewEvents.length)})</span>
+              </Button>
+            )}
+            {isEditable && (
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleUndo}
+                  disabled={history.past.length === 0 || uploading}
+                  aria-label="撤销"
+                  title="撤销 (Ctrl/⌘ + Z)"
+                  className="max-xl:px-2"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">撤销</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleRedo}
+                  disabled={history.future.length === 0 || uploading}
+                  aria-label="重做"
+                  title="重做 (Ctrl/⌘ + Shift + Z / Ctrl + Y)"
+                  className="max-xl:px-2"
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">重做</span>
+                </Button>
+              </div>
+            )}
+            <ShortcutHelp showHistory={isEditable} />
             {isEditable ? (
               <>
                 <span className="text-xs text-slate-400">
-                  {saveState === 'saving' && '保存中...'}
+                  {saveState === 'saving' && '保存中…'}
                   {saveState === 'dirty' && '有未保存修改'}
                   {saveState === 'saved' && lastSavedAt && `已保存 ${formatTimeHM(lastSavedAt)}`}
-                  {saveState === 'error' && (
+                  {saveState === 'error' && !conflictError && (
                     <button
                       type="button"
                       onClick={() => void saveNow(false)}
@@ -1297,36 +1750,102 @@ export function FinanceWorkbenchPage() {
                   onClick={() => void handleClickSubmit()}
                   disabled={uploading || hasPendingOcr}
                 >
-                  {submission.status === 'rejected' ? '重新提交复验' : '提交复验'}
+                  {submission.status === 'rejected' ? '重新提交复核' : '提交复核'}
                 </Button>
               </>
             ) : (
-              <Button variant="outline" size="sm" onClick={() => navigate('/finance/workbench')}>
-                新建上传
-              </Button>
+              <>
+                {submission.status === 'approved' && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleExportApproved()}
+                    loading={exporting}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>导出工资单</span>
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => navigate('/finance/workbench')}>
+                  新建上传
+                </Button>
+              </>
             )}
           </div>
         </div>
 
+        {/* HTTP 409 optimistic lock conflict banner */}
+        {conflictError && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+              <div className="leading-relaxed">
+                <span className="font-semibold">保存冲突：</span>
+                <span>{conflictError}</span>
+                <span className="ml-1 text-amber-700">本地修改已保留。</span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleReloadLatestAfterConflict()}
+                disabled={resolvingConflict}
+              >
+                重新加载最新版本
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleOverwriteRetryAfterConflict()}
+                loading={resolvingConflict}
+              >
+                覆盖重试
+              </Button>
+            </div>
+          </div>
+        )}
+
         {/* Rejection banner */}
         {submission.status === 'rejected' && (
           <div className="flex shrink-0 items-start justify-between gap-3 border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
-            <div className="flex items-start gap-2 min-w-0">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-              <div className={rejectionCollapsed ? 'truncate' : 'leading-relaxed'}>
-                <span className="font-semibold">退回原因：</span>
-                <span>{submission.review_comment || '管理员退回了此单据，请核对后重新提交'}</span>
-                {submission.reviewer_name && (
-                  <span className="ml-2 text-rose-600/80 tabular-nums">
-                    （{submission.reviewer_name} · {formatDateTime(submission.reviewed_at, true)}）
-                  </span>
+              <div className="min-w-0 flex-1">
+                <div className={rejectionCollapsed ? 'truncate' : 'leading-relaxed'}>
+                  <span className="font-semibold">退回原因：</span>
+                  <span>{submission.review_comment || '管理员退回了此单据，请核对后重新提交'}</span>
+                  {submission.reviewer_name && (
+                    <span className="ml-2 text-rose-600/80 tabular-nums">
+                      （{submission.reviewer_name} · {formatDateTime(submission.reviewed_at)}）
+                    </span>
+                  )}
+                </div>
+                {!rejectionCollapsed && latestRejectAnnotations.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {latestRejectAnnotations.map((ann, idx) => {
+                      const prefix = formatAnnotationPrefix(ann, images, records)
+                      return (
+                        <button
+                          key={`reject-ann-${idx}`}
+                          type="button"
+                          onClick={() => handleFocusAnnotation(ann)}
+                          title={ann.message}
+                          className="inline-flex max-w-full items-center gap-1 rounded-md border border-rose-300 bg-white/80 px-2 py-0.5 text-left text-[11px] text-rose-800 transition-colors hover:bg-rose-100 cursor-pointer"
+                        >
+                          {prefix && <span className="shrink-0 font-medium text-rose-700">{prefix}：</span>}
+                          <span className="truncate">{ann.message}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 )}
               </div>
             </div>
             <button
               type="button"
               onClick={() => setRejectionCollapsed((v) => !v)}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
             >
               {rejectionCollapsed ? (
                 <>
@@ -1349,13 +1868,36 @@ export function FinanceWorkbenchPage() {
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
             <span className="font-semibold">已复核通过</span>
             <span className="text-emerald-700/90 tabular-nums">
-              复核人：{submission.reviewer_name || '—'} · {formatDateTime(submission.reviewed_at, true)}
+              复核人：{submission.reviewer_name || EMPTY} · {formatDateTime(submission.reviewed_at)}
             </span>
             {submission.review_comment && (
               <span className="truncate text-emerald-700" title={submission.review_comment}>
                 · 意见：{submission.review_comment}
               </span>
             )}
+          </div>
+        )}
+
+        {/* Collapsible ReviewTimeline */}
+        {reviewEvents.length > 0 && timelineOpen && (
+          <div className="max-h-56 shrink-0 overflow-y-auto border-b border-slate-200 bg-slate-50 px-4 py-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-700">审核流转记录</span>
+              <button
+                type="button"
+                onClick={() => setTimelineOpen(false)}
+                className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-xs font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
+              >
+                <span>收起</span>
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <ReviewTimeline
+              events={reviewEvents}
+              images={images}
+              records={records}
+              onFocusAnnotation={handleFocusAnnotation}
+            />
           </div>
         )}
 
@@ -1366,12 +1908,16 @@ export function FinanceWorkbenchPage() {
             <ImageViewer
               images={images}
               activeImageId={activeImage?.id ?? null}
+              flashSeq={flashSeq}
               onSelectImage={(imgId) => {
                 setActiveImageId(imgId)
+                setSelectedRecordId(null)
+                setFocusTarget(null)
                 setFocusedSheetField(null)
               }}
               records={records}
               editable={isEditable}
+              disabled={uploading}
               onAddFiles={(files) => void handleFilesSelected(files)}
               onDeleteImage={handleDeleteImage}
               onReprocessImage={handleReprocessImage}
@@ -1406,7 +1952,7 @@ export function FinanceWorkbenchPage() {
               {showSheetHeader && activeImage && (
                 <SheetHeaderCard
                   image={activeImage}
-                  readOnly={!isEditable}
+                  readOnly={!isEditable || uploading}
                   focusedField={focusedSheetField}
                   onChangeHeader={handleChangeHeader}
                   onApplyMainPrice={handleApplyMainPrice}
@@ -1422,6 +1968,12 @@ export function FinanceWorkbenchPage() {
                 records={visibleRecords}
                 onlyIssues={isEditable ? onlyIssues : false}
                 focusTarget={focusTarget}
+                selectedRecordId={selectedRecordId}
+                onRowFocus={handleRowFocus}
+                disabled={uploading}
+                lowConfidenceThreshold={submission.validation.thresholds.ocr_low_confidence}
+                timedOutImageIds={timedOutImageIds}
+                reprocessingImageId={reprocessingImageId}
                 onSelectImage={(imgId) => {
                   setActiveImageId(imgId)
                   setFocusedSheetField(null)
@@ -1433,6 +1985,7 @@ export function FinanceWorkbenchPage() {
                 onDeleteRecord={handleDeleteRecord}
                 onAddRecord={handleAddRecord}
                 onDeleteFailedImage={(imgId) => void handleDeleteImage(imgId)}
+                onReprocessImage={(imgId) => void handleReprocessImage(imgId)}
               />
             </>
           }
@@ -1442,7 +1995,7 @@ export function FinanceWorkbenchPage() {
         <Modal
           open={submitModalOpen}
           onClose={() => !submitting && setSubmitModalOpen(false)}
-          title={submission.status === 'rejected' ? '确认重新提交复验' : '确认提交复验'}
+          title={submission.status === 'rejected' ? '确认重新提交复核' : '确认提交复核'}
           footer={
             <>
               <Button variant="outline" onClick={() => setSubmitModalOpen(false)} disabled={submitting}>
@@ -1457,34 +2010,28 @@ export function FinanceWorkbenchPage() {
           <dl className="grid grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs">
             <div>
               <dt className="text-slate-500">记账日期</dt>
-              <dd className="mt-0.5 font-semibold text-slate-900 tabular-nums">{workDate}</dd>
+              <dd className="mt-0.5 font-semibold text-slate-900 tabular-nums">{formatWorkDate(workDate, 'full')}</dd>
             </div>
             <div>
-              <dt className="text-slate-500">单据张数（分流）</dt>
-              <dd className="mt-0.5 flex items-center gap-1.5 font-semibold text-slate-900 tabular-nums">
-                <span>{images.length} 张</span>
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium">
-                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-emerald-700">
-                    绿灯 {submitSummary.greenSheets}
-                  </span>
-                  {submitSummary.yellowSheets > 0 && (
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">
-                      黄灯 {submitSummary.yellowSheets}
-                    </span>
-                  )}
-                </span>
+              <dt className="text-slate-500">单据张数</dt>
+              <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 font-semibold text-slate-900 tabular-nums">
+                <span>{formatNumber(images.length)} 张</span>
+                <Badge size="xs" tone="emerald">已就绪 {formatNumber(submitSummary.greenSheets)}</Badge>
+                {submitSummary.yellowSheets > 0 && (
+                  <Badge size="xs" tone="amber">待确认 {formatNumber(submitSummary.yellowSheets)}</Badge>
+                )}
               </dd>
             </div>
             <div>
               <dt className="text-slate-500">明细条数 / 总数量</dt>
               <dd className="mt-0.5 font-semibold text-slate-900 tabular-nums">
-                {records.length} 条 · {formatNumber(submitSummary.totalQuantity)}
+                {formatNumber(records.length)} 条 · {formatNumber(submitSummary.totalQuantity)}
               </dd>
             </div>
             <div>
               <dt className="text-slate-500">预计工资总额</dt>
               <dd className="mt-0.5 font-semibold text-blue-700 tabular-nums">
-                ¥{submitSummary.totalAmount.toFixed(2)}
+                {formatMoney(submitSummary.totalAmount)}
               </dd>
             </div>
           </dl>
@@ -1493,29 +2040,28 @@ export function FinanceWorkbenchPage() {
             <div className="mt-3.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
               <div className="space-y-1 leading-relaxed">
-                <p className="font-medium">以下黄灯提醒不阻断提交，请确认已核对无误：</p>
+                <p className="font-medium">以下提醒尚未确认：</p>
                 <ul className="list-disc space-y-0.5 pl-4 text-amber-800">
                   {validation.unresolved_warning_count > 0 && (
                     <li>
-                      尚有{' '}
                       <strong className="tabular-nums">
-                        {validation.unresolved_warning_count}
+                        {formatNumber(validation.unresolved_warning_count)}
                       </strong>{' '}
-                      处未点击「确认无误」的黄灯提醒（共 {validation.warning_count} 处提醒）
+                      处提醒未确认
                     </li>
                   )}
                   {submitSummary.unverifiedCount > 0 && (
                     <li>
-                      尚有 <strong className="tabular-nums">{submitSummary.unverifiedCount}</strong>{' '}
-                      条记录未勾选「已核对 ✓」
+                      <strong className="tabular-nums">{formatNumber(submitSummary.unverifiedCount)}</strong>{' '}
+                      条明细未核对
                     </li>
                   )}
                 </ul>
                 {submitSummary.unresolvedSheetWarnings.length > 0 && (
-                  <div className="mt-1.5 max-h-24 overflow-y-auto rounded bg-amber-100/60 px-2 py-1 text-[11px] text-amber-900">
-                    {submitSummary.unresolvedSheetWarnings.map((msg, i) => (
-                      <div key={i} className="truncate" title={msg}>
-                        • {msg}
+                  <div className="mt-1.5 max-h-24 overflow-y-auto rounded-lg bg-amber-100/60 px-2 py-1 text-[11px] text-amber-900">
+                    {submitSummary.unresolvedSheetWarnings.map(({ sheetNo, filename, message }, i) => (
+                      <div key={i} className="break-all">
+                        {sheetNo ? <span className="font-mono tabular-nums">No.{sheetNo}</span> : filename}：{message}
                       </div>
                     ))}
                   </div>
@@ -1525,10 +2071,163 @@ export function FinanceWorkbenchPage() {
           )}
 
           <p className="mt-3 text-xs text-slate-500">
-            提交后单据将进入管理员复验队列，复验期间不可编辑。金额最终以后端校验结算值为准。
+            提交后在复核完成前不能修改。
           </p>
         </Modal>
       </div>
     </NarrowScreenGuard>
+  )
+}
+
+function FinanceHomeSummary() {
+  const navigate = useNavigate()
+  const { badgeCount, refreshBadgeCount } = useAuth()
+  const [summary, setSummary] = useState<FinanceSummaryOut | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const reqSeq = useRef(0)
+
+  const loadSummary = useCallback(async () => {
+    const seq = ++reqSeq.current
+    setLoadFailed(false)
+    try {
+      const data = await financeApi.getSummary(todayIsoDate().slice(0, 7))
+      if (seq !== reqSeq.current) return
+      setSummary(data)
+    } catch {
+      if (seq === reqSeq.current) setLoadFailed(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadSummary()
+    return () => { reqSeq.current++ }
+  }, [loadSummary])
+
+  useEffect(() => {
+    if (summary && summary.rejected_count !== badgeCount) void refreshBadgeCount()
+  }, [summary, badgeCount, refreshBadgeCount])
+
+  if (!summary) {
+    return (
+      <div role="status" className="flex items-center justify-center gap-2 py-4 text-xs text-slate-500">
+        {loadFailed ? (
+          <>
+            加载汇总失败
+            <Button size="xs" variant="outline" onClick={() => void loadSummary()}>重试</Button>
+          </>
+        ) : '加载汇总中…'}
+      </div>
+    )
+  }
+
+  const { month } = summary
+  const unexportedLabel = `未导出 ${formatNumber(month.unexported_count)} 单`
+  const taskGroups = [
+    { status: 'rejected', items: summary.rejected, count: summary.rejected_count },
+    { status: 'draft', items: summary.drafts, count: summary.draft_count },
+  ] as const
+  return (
+    <>
+      {summary.rejected_count + summary.draft_count > 0 && (
+        <section className="rounded-lg border border-slate-200 bg-white px-5 pt-3 pb-1.5">
+          <h2 className="mb-1.5 text-sm font-semibold text-slate-900">需要处理</h2>
+          {taskGroups.map(({ status, items, count }) => {
+            if (!count) return null
+            const rejected = status === 'rejected'
+            const meta = STATUS_META[status]
+            return (
+              <div key={status} className="divide-y divide-slate-100 border-t border-slate-100">
+                {items.map((item) => {
+                  const reason = item.review_comment?.trim().split(/\r?\n/, 1)[0]
+                  const time = formatDateTime(rejected ? item.reviewed_at : item.updated_at)
+                  return (
+                    <div
+                      key={item.id}
+                      className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 py-1.5 text-xs tabular-nums sm:grid-cols-[3.5rem_11rem_minmax(0,1fr)_auto_auto]"
+                    >
+                      <Badge tone={meta.tone} className="justify-center">{meta.label}</Badge>
+                      <span className="truncate font-mono tabular-nums text-[13px] font-medium text-slate-900" title={item.submission_no}>
+                        {item.submission_no}
+                      </span>
+                      {rejected ? (
+                        <span
+                          className={`col-span-2 truncate sm:col-span-1 ${reason ? 'text-rose-700' : 'text-slate-300'}`}
+                          title={item.review_comment || undefined}
+                        >
+                          {reason || EMPTY}
+                        </span>
+                      ) : (
+                        <span className="col-span-2 text-slate-600 sm:col-span-1">
+                          {formatNumber(item.image_count)} 图 · {formatNumber(item.record_count)} 条
+                        </span>
+                      )}
+                      <span className={`text-right whitespace-nowrap sm:w-24 ${time === EMPTY ? 'text-slate-300' : 'text-slate-500'}`}>
+                        {time}
+                      </span>
+                      <Button
+                        size="xs"
+                        variant={rejected ? 'danger-outline' : 'outline'}
+                        className="col-start-3 row-start-1 sm:col-start-auto sm:row-start-auto"
+                        onClick={() => navigate(`/finance/workbench/${item.id}`)}
+                      >
+                        {rejected ? '修改' : '继续'}
+                      </Button>
+                    </div>
+                  )
+                })}
+                {count > items.length && (
+                  <div className="py-1.5 text-right text-xs">
+                    <Link
+                      to={`/finance/submissions?status=${status}`}
+                      aria-label={`查看全部${meta.label}单据，共 ${formatNumber(count)} 单`}
+                      className="font-medium text-blue-600 hover:underline"
+                    >
+                      全部 {formatNumber(count)} 单 →
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </section>
+      )}
+
+      {summary.pending_review_count > 0 && (
+        <section className="rounded-lg border border-slate-200 bg-white px-5 py-3">
+          <h2 className="mb-1.5 text-sm font-semibold text-slate-900">等待复核</h2>
+          <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
+            {summary.pending.map((item) => (
+              <Link
+                key={item.id}
+                to={`/finance/workbench/${item.id}`}
+                className="group flex items-center gap-2 py-1 text-xs text-slate-500 tabular-nums whitespace-nowrap"
+              >
+                <span className="truncate font-mono tabular-nums text-[13px] text-blue-600 group-hover:underline" title={item.submission_no}>
+                  {item.submission_no}
+                </span>
+                <span>· 已等 {formatWait(hoursSince(item.submitted_at))}</span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="rounded-lg border border-slate-200 bg-white px-5 py-3">
+        <h2 className="mb-1.5 text-sm font-semibold text-slate-900">本月</h2>
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-slate-600 tabular-nums">
+          <span>已通过 {formatNumber(month.approved_count)} 单</span>
+          <span className="text-slate-300">·</span>
+          <span>工资合计 <strong className="font-semibold text-slate-900">{formatMoney(month.approved_amount)}</strong></span>
+          <span className="text-slate-300">·</span>
+          {month.unexported_count > 0 ? (
+            <Link to="/finance/submissions?status=approved" className="text-blue-600 hover:underline">
+              {unexportedLabel}
+            </Link>
+          ) : (
+            <span>{unexportedLabel}</span>
+          )}
+        </p>
+      </section>
+    </>
   )
 }

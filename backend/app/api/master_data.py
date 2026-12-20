@@ -1,8 +1,9 @@
 import csv
 import io
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import openpyxl
 from fastapi import (
@@ -11,28 +12,51 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
 )
-from sqlalchemy import or_, select
+from sqlalchemy import Integer, case, cast, func, not_, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_admin
-from app.models import Employee, PieceRate, SpecVocabulary, User, utc_now
+from app.models import (
+    Employee,
+    PieceRate,
+    SpecVocabulary,
+    SubmissionImage,
+    User,
+    WorkRecord,
+    utc_now,
+)
 from app.schemas import (
     EmployeeCreate,
+    EmployeeListResponse,
     EmployeeOut,
     EmployeeUpdate,
+    ImportRowResult,
     MasterDataImportResult,
     PieceRateCreate,
+    PieceRateListResponse,
     PieceRateOut,
     PieceRateUpdate,
     SpecVocabularyCreate,
+    SpecVocabularyListResponse,
     SpecVocabularyOut,
     SpecVocabularyUpdate,
 )
+from app.services.audit import log_audit
+from app.services.employee_import import (
+    EMPLOYEE_HEADER_MAP,
+    clean_emp_code,
+    clean_text,
+    find_header_row_index,
+    read_spreadsheet_rows,
+)
+from app.services.settings_service import SettingsService
 
 router = APIRouter(prefix="/admin/master-data", tags=["admin-master-data"])
 
@@ -68,19 +92,6 @@ CATEGORY_ALIASES = {
     "单位": "unit",
     "process": "process",
     "工序": "process",
-}
-
-EMPLOYEE_HEADER_MAP = {
-    "emp_code": "emp_code",
-    "工号": "emp_code",
-    "员工编号": "emp_code",
-    "name": "name",
-    "姓名": "name",
-    "workshop": "workshop",
-    "车间": "workshop",
-    "is_active": "is_active",
-    "启用": "is_active",
-    "状态": "is_active",
 }
 
 PIECE_RATE_HEADER_MAP = {
@@ -159,17 +170,80 @@ def _parse_positive_price(value: Any) -> Decimal | None:
     return dec.quantize(Decimal("0.0001"))
 
 
+def _validate_alias_regex(vocab_type: str, raw_pattern: str) -> str | None:
+    if vocab_type != "alias_rule":
+        return None
+    try:
+        re.compile(raw_pattern)
+    except re.error as exc:
+        return f"无效的正则表达式: {exc}"
+    return None
+
+
+def _sanitize_excel_cell(value: Any) -> Any:
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@"):
+        return f"'{value}"
+    return value
+
+
+def _resolve_export_format(db: Session, fmt: Literal["xlsx", "csv"] | None) -> Literal["xlsx", "csv"]:
+    if fmt in ("xlsx", "csv"):
+        return fmt
+    effective = SettingsService.get_effective(db).export_default_format
+    if effective == "csv":
+        return "csv"
+    return "xlsx"
+
+
+def _build_export_response(
+    headers: list[str],
+    rows: list[list[Any]],
+    *,
+    fmt: Literal["xlsx", "csv"],
+    filename_prefix: str,
+) -> Response:
+    sanitized_rows = [[_sanitize_excel_cell(cell) for cell in row] for row in rows]
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerows(sanitized_rows)
+        content = buf.getvalue().encode("utf-8-sig")
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename_prefix}.csv"'},
+        )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.append(headers)
+    for row in sanitized_rows:
+        ws.append(row)
+    out = io.BytesIO()
+    wb.save(out)
+    wb.close()
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename_prefix}.xlsx"'},
+    )
+
+
 def _read_tabular_upload(
     file: UploadFile,
     header_map: dict[str, str],
+    *,
+    required_keys: set[str] | None = None,
 ) -> list[tuple[int, dict[str, Any]]]:
-    """Read UTF-8/UTF-8-SIG .csv or .xlsx upload into list of (row_number, mapped_dict)."""
+    """Read UTF-8/UTF-8-SIG .csv, .xlsx, or .xls upload into list of (row_number, mapped_dict)."""
     filename = Path(file.filename or "").name
     ext = Path(filename).suffix.lower()
-    if ext not in {".csv", ".xlsx"}:
+    if ext not in {".csv", ".xlsx", ".xls"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="仅支持 .csv 或 .xlsx 文件导入",
+            detail="仅支持 .csv、.xlsx 或 .xls 文件导入",
         )
 
     raw = file.file.read()
@@ -178,52 +252,37 @@ def _read_tabular_upload(
     if len(raw) > MAX_IMPORT_BYTES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="导入文件超过 10MB 限制")
 
-    rows: list[tuple[int, list[Any]]] = []
-    if ext == ".csv":
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="CSV 文件必须使用 UTF-8 编码",
-            ) from exc
-        reader = csv.reader(io.StringIO(text))
-        for row_num, values in enumerate(reader, start=1):
-            rows.append((row_num, values))
-    else:
-        try:
-            wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Excel 文件无法解析：{exc}",
-            ) from exc
-        try:
-            ws = wb.active
-            if ws is None:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Excel 无有效工作表")
-            for row_num, values in enumerate(ws.iter_rows(values_only=True), start=1):
-                rows.append((row_num, list(values)))
-        finally:
-            wb.close()
+    try:
+        rows = read_spreadsheet_rows(raw, ext)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="CSV 文件必须使用 UTF-8 编码",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Excel 文件无法解析：{exc}",
+        ) from exc
 
     if not rows:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="导入文件无表头和数据")
 
-    _, header_row = rows[0]
-    col_keys: list[str | None] = []
-    for cell in header_row:
-        normalized = _cell_str(cell).lstrip("\ufeff").lower()
-        col_keys.append(header_map.get(normalized) or header_map.get(_cell_str(cell).lstrip("\ufeff")))
-
-    if not any(col_keys):
+    header_match = find_header_row_index(
+        rows,
+        header_map,
+        max_scan=10,
+        required_keys=required_keys,
+    )
+    if header_match is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="未识别到有效表头列，请检查模板列名",
         )
 
+    header_idx, col_keys = header_match
     parsed: list[tuple[int, dict[str, Any]]] = []
-    for row_num, values in rows[1:]:
+    for row_num, values in rows[header_idx + 1 :]:
         if all(_cell_str(v) == "" for v in values):
             continue
         mapped: dict[str, Any] = {}
@@ -233,6 +292,18 @@ def _read_tabular_upload(
             mapped[key] = values[idx] if idx < len(values) else None
         parsed.append((row_num, mapped))
     return parsed
+
+
+def _emp_code_order_clauses(*, desc: bool = False) -> tuple[Any, ...]:
+    """Order numeric employee codes by integer value first, then non-numeric codes lexicographically."""
+    is_numeric = not_(Employee.emp_code.op("GLOB", is_comparison=True)("*[^0-9]*")) & (
+        Employee.emp_code != ""
+    )
+    numeric_bucket = case((is_numeric, 0), else_=1)
+    numeric_val = case((is_numeric, cast(Employee.emp_code, Integer)), else_=None)
+    if desc:
+        return (numeric_bucket.asc(), numeric_val.desc(), Employee.emp_code.desc())
+    return (numeric_bucket.asc(), numeric_val.asc(), Employee.emp_code.asc())
 
 
 def _piece_rate_out(rate: PieceRate) -> PieceRateOut:
@@ -250,18 +321,27 @@ def _piece_rate_out(rate: PieceRate) -> PieceRateOut:
 
 
 # ===== Employees =====
-@router.get("/employees", response_model=list[EmployeeOut])
+@router.get("/employees", response_model=EmployeeListResponse)
 def list_employees(
+    q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
+    workshop: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
+    sort: Literal["emp_code", "name", "workshop", "updated_at"] = Query(default="emp_code"),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> list[EmployeeOut]:
+) -> EmployeeListResponse:
     stmt = select(Employee)
     if is_active is not None:
         stmt = stmt.where(Employee.is_active.is_(is_active))
-    if keyword and keyword.strip():
-        kw = f"%{keyword.strip()}%"
+    if workshop and workshop.strip():
+        stmt = stmt.where(Employee.workshop == workshop.strip())
+    search = q if q is not None else keyword
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
         stmt = stmt.where(
             or_(
                 Employee.emp_code.ilike(kw),
@@ -269,14 +349,58 @@ def list_employees(
                 Employee.workshop.ilike(kw),
             )
         )
-    rows = db.scalars(stmt.order_by(Employee.emp_code.asc(), Employee.id.asc())).all()
-    return [EmployeeOut.model_validate(r) for r in rows]
+
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    if sort == "emp_code":
+        order_clauses = _emp_code_order_clauses(desc=(order == "desc"))
+    else:
+        sort_col = {
+            "name": Employee.name,
+            "workshop": Employee.workshop,
+            "updated_at": Employee.updated_at,
+        }[sort]
+        order_clauses = (sort_col.desc() if order == "desc" else sort_col.asc(),)
+    rows = db.scalars(
+        stmt.order_by(*order_clauses, Employee.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return EmployeeListResponse(
+        items=[EmployeeOut.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/employees/export")
+def export_employees(
+    request: Request,
+    format: Literal["xlsx", "csv"] | None = Query(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    fmt = _resolve_export_format(db, format)
+    rows = db.scalars(select(Employee).order_by(*_emp_code_order_clauses(), Employee.id.asc())).all()
+    headers = ["emp_code", "name", "workshop", "is_active"]
+    data = [[r.emp_code, r.name, r.workshop, "1" if r.is_active else "0"] for r in rows]
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.employee.export",
+        resource_type="employee",
+        summary=f"导出员工主数据 ({len(rows)} 条, {fmt})",
+        request=request,
+    )
+    db.commit()
+    return _build_export_response(headers, data, fmt=fmt, filename_prefix="employees")
 
 
 @router.post("/employees", response_model=EmployeeOut, status_code=status.HTTP_201_CREATED)
 def create_employee(
     payload: EmployeeCreate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> EmployeeOut:
     emp_code = payload.emp_code.strip()
@@ -293,6 +417,16 @@ def create_employee(
         is_active=payload.is_active,
     )
     db.add(emp)
+    db.flush()
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.employee.create",
+        resource_type="employee",
+        resource_id=str(emp.id),
+        summary=f"新增员工 {emp.emp_code} ({emp.name})",
+        request=request,
+    )
     db.commit()
     db.refresh(emp)
     return EmployeeOut.model_validate(emp)
@@ -302,7 +436,8 @@ def create_employee(
 def update_employee(
     employee_id: int,
     payload: EmployeeUpdate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> EmployeeOut:
     emp = db.get(Employee, employee_id)
@@ -331,88 +466,196 @@ def update_employee(
         emp.is_active = payload.is_active
 
     emp.updated_at = utc_now()
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.employee.update",
+        resource_type="employee",
+        resource_id=str(emp.id),
+        summary=f"更新员工 {emp.emp_code} ({emp.name})",
+        request=request,
+    )
     db.commit()
     db.refresh(emp)
     return EmployeeOut.model_validate(emp)
 
 
-@router.delete("/employees/{employee_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/employees/{employee_id}")
 def delete_employee(
     employee_id: int,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    hard: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> Response:
+) -> dict[str, Any]:
     emp = db.get(Employee, employee_id)
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="员工记录不存在")
+
+    if not hard:
+        emp.is_active = False
+        emp.updated_at = utc_now()
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.employee.disable",
+            resource_type="employee",
+            resource_id=str(emp.id),
+            summary=f"停用员工 {emp.emp_code} ({emp.name})",
+            request=request,
+        )
+        db.commit()
+        return {"ok": True, "action": "disabled"}
+
+    referenced = db.scalar(
+        select(WorkRecord.id).where(WorkRecord.staff_code == emp.emp_code).limit(1)
+    )
+    if referenced is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该员工已被历史工资记录引用，仅允许停用，不可物理删除",
+        )
+
+    emp_code = emp.emp_code
+    emp_name = emp.name
     db.delete(emp)
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.employee.delete",
+        resource_type="employee",
+        resource_id=str(employee_id),
+        summary=f"物理删除员工 {emp_code} ({emp_name})",
+        request=request,
+    )
     db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return {"ok": True, "action": "deleted"}
 
 
 @router.post("/employees/import", response_model=MasterDataImportResult)
 def import_employees(
+    request: Request,
     file: UploadFile = File(...),
-    _admin: User = Depends(require_admin),
+    dry_run: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
-    rows = _read_tabular_upload(file, EMPLOYEE_HEADER_MAP)
+    rows = _read_tabular_upload(
+        file,
+        EMPLOYEE_HEADER_MAP,
+        required_keys={"emp_code", "name"},
+    )
     existing_map = {e.emp_code: e for e in db.scalars(select(Employee)).all()}
 
     created = 0
     updated = 0
     skipped = 0
     errors: list[str] = []
+    row_results: list[ImportRowResult] = []
 
     for row_num, data in rows:
-        emp_code = _cell_str(data.get("emp_code"))
-        name = _cell_str(data.get("name"))
+        emp_code = clean_emp_code(data.get("emp_code"))
+        name = clean_text(data.get("name"))
+        workshop_raw = clean_text(data.get("workshop")) if "workshop" in data else ""
+        is_active_raw = _cell_str(data.get("is_active")) if "is_active" in data else ""
+
+        # Skip blank template rows / footer rows (e.g. sequence number only or "制表" row)
+        if not emp_code and not name and not workshop_raw:
+            continue
         if not emp_code:
+            msg = f"第 {row_num} 行：工号为空"
             skipped += 1
-            errors.append(f"第 {row_num} 行：工号为空")
+            errors.append(msg)
+            row_results.append(ImportRowResult(row=row_num, action="error", key="", message=msg))
             continue
         if not name:
+            msg = f"第 {row_num} 行：姓名为空（工号 {emp_code}）"
             skipped += 1
-            errors.append(f"第 {row_num} 行：姓名为空（工号 {emp_code}）")
+            errors.append(msg)
+            row_results.append(
+                ImportRowResult(row=row_num, action="error", key=emp_code, message=msg)
+            )
             continue
-        workshop = _cell_str(data.get("workshop")) or "毛条车间"
-        is_active = _parse_bool(data.get("is_active"), default=True)
+
 
         existing = existing_map.get(emp_code)
         if existing is not None:
             existing.name = name
-            existing.workshop = workshop
-            existing.is_active = is_active
+            if workshop_raw != "":
+                existing.workshop = workshop_raw
+            if is_active_raw != "":
+                existing.is_active = _parse_bool(data.get("is_active"), default=existing.is_active)
             existing.updated_at = utc_now()
             updated += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="update", key=emp_code, message="更新员工")
+            )
         else:
             emp = Employee(
                 emp_code=emp_code,
                 name=name,
-                workshop=workshop,
-                is_active=is_active,
+                workshop=workshop_raw or "毛条车间",
+                is_active=_parse_bool(data.get("is_active"), default=True)
+                if is_active_raw != ""
+                else True,
             )
             db.add(emp)
             existing_map[emp_code] = emp
             created += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="create", key=emp_code, message="新增员工")
+            )
 
-    db.commit()
-    return MasterDataImportResult(created=created, updated=updated, skipped=skipped, errors=errors)
+    if dry_run:
+        db.rollback()
+    else:
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.employee.import",
+            resource_type="employee",
+            summary=f"导入员工主数据：新增 {created}，更新 {updated}，跳过 {skipped}",
+            request=request,
+        )
+        db.commit()
+
+    return MasterDataImportResult(
+        created=created,
+        updated=updated,
+        skipped=skipped,
+        dry_run=dry_run,
+        errors=errors,
+        rows=row_results,
+    )
 
 
 # ===== Piece Rates =====
-@router.get("/piece-rates", response_model=list[PieceRateOut])
+@router.get("/piece-rates", response_model=PieceRateListResponse)
 def list_piece_rates(
+    q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
     process_type: str | None = Query(default=None),
+    workshop: str | None = Query(default=None),
+    is_active: bool | None = Query(default=None),
+    sort: Literal["product_key", "process_type", "unit_price", "updated_at"] = Query(
+        default="product_key"
+    ),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> list[PieceRateOut]:
+) -> PieceRateListResponse:
     stmt = select(PieceRate)
     if process_type and process_type in VALID_PROCESS_TYPES:
         stmt = stmt.where(PieceRate.process_type == process_type)
-    if keyword and keyword.strip():
-        kw = f"%{keyword.strip()}%"
+    if workshop and workshop.strip():
+        stmt = stmt.where(PieceRate.workshop == workshop.strip())
+    if is_active is not None:
+        stmt = stmt.where(PieceRate.is_active.is_(is_active))
+    search = q if q is not None else keyword
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
         stmt = stmt.where(
             or_(
                 PieceRate.product_key.ilike(kw),
@@ -420,16 +663,70 @@ def list_piece_rates(
                 PieceRate.remark.ilike(kw),
             )
         )
+
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    sort_col = {
+        "product_key": PieceRate.product_key,
+        "process_type": PieceRate.process_type,
+        "unit_price": PieceRate.unit_price,
+        "updated_at": PieceRate.updated_at,
+    }[sort]
+    order_expr = sort_col.desc() if order == "desc" else sort_col.asc()
     rows = db.scalars(
-        stmt.order_by(PieceRate.product_key.asc(), PieceRate.process_type.asc(), PieceRate.id.asc())
+        stmt.order_by(order_expr, PieceRate.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     ).all()
-    return [_piece_rate_out(r) for r in rows]
+    return PieceRateListResponse(
+        items=[_piece_rate_out(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/piece-rates/export")
+def export_piece_rates(
+    request: Request,
+    format: Literal["xlsx", "csv"] | None = Query(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    fmt = _resolve_export_format(db, format)
+    rows = db.scalars(
+        select(PieceRate).order_by(
+            PieceRate.product_key.asc(), PieceRate.process_type.asc(), PieceRate.id.asc()
+        )
+    ).all()
+    headers = ["product_key", "process_type", "unit_price", "workshop", "is_active", "remark"]
+    data = [
+        [
+            r.product_key,
+            r.process_type,
+            str(r.unit_price),
+            r.workshop,
+            "1" if r.is_active else "0",
+            r.remark or "",
+        ]
+        for r in rows
+    ]
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.piece_rate.export",
+        resource_type="piece_rate",
+        summary=f"导出工价主数据 ({len(rows)} 条, {fmt})",
+        request=request,
+    )
+    db.commit()
+    return _build_export_response(headers, data, fmt=fmt, filename_prefix="piece_rates")
 
 
 @router.post("/piece-rates", response_model=PieceRateOut, status_code=status.HTTP_201_CREATED)
 def create_piece_rate(
     payload: PieceRateCreate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> PieceRateOut:
     product_key = payload.product_key.strip()
@@ -459,6 +756,16 @@ def create_piece_rate(
         remark=payload.remark.strip() if payload.remark and payload.remark.strip() else None,
     )
     db.add(rate)
+    db.flush()
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.piece_rate.create",
+        resource_type="piece_rate",
+        resource_id=str(rate.id),
+        summary=f"新增工价 {rate.product_key}/{rate.process_type} = {rate.unit_price}",
+        request=request,
+    )
     db.commit()
     db.refresh(rate)
     return _piece_rate_out(rate)
@@ -468,7 +775,8 @@ def create_piece_rate(
 def update_piece_rate(
     rate_id: int,
     payload: PieceRateUpdate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> PieceRateOut:
     rate = db.get(PieceRate, rate_id)
@@ -510,29 +818,83 @@ def update_piece_rate(
         rate.remark = payload.remark.strip() or None
 
     rate.updated_at = utc_now()
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.piece_rate.update",
+        resource_type="piece_rate",
+        resource_id=str(rate.id),
+        summary=f"更新工价 {rate.product_key}/{rate.process_type} = {rate.unit_price}",
+        request=request,
+    )
     db.commit()
     db.refresh(rate)
     return _piece_rate_out(rate)
 
 
-@router.delete("/piece-rates/{rate_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/piece-rates/{rate_id}")
 def delete_piece_rate(
     rate_id: int,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    hard: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> Response:
+) -> dict[str, Any]:
     rate = db.get(PieceRate, rate_id)
     if rate is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="工价记录不存在")
+
+    if not hard:
+        rate.is_active = False
+        rate.updated_at = utc_now()
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.piece_rate.disable",
+            resource_type="piece_rate",
+            resource_id=str(rate.id),
+            summary=f"停用工价 {rate.product_key}/{rate.process_type}",
+            request=request,
+        )
+        db.commit()
+        return {"ok": True, "action": "disabled"}
+
+    referenced = db.scalar(
+        select(WorkRecord.id)
+        .where(
+            WorkRecord.product_spec == rate.product_key,
+            WorkRecord.process_type == rate.process_type,
+        )
+        .limit(1)
+    )
+    if referenced is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该工价已被历史工资记录引用，仅允许停用，不可物理删除",
+        )
+
+    product_key = rate.product_key
+    process_type = rate.process_type
     db.delete(rate)
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.piece_rate.delete",
+        resource_type="piece_rate",
+        resource_id=str(rate_id),
+        summary=f"物理删除工价 {product_key}/{process_type}",
+        request=request,
+    )
     db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return {"ok": True, "action": "deleted"}
 
 
 @router.post("/piece-rates/import", response_model=MasterDataImportResult)
 def import_piece_rates(
+    request: Request,
     file: UploadFile = File(...),
-    _admin: User = Depends(require_admin),
+    dry_run: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
     rows = _read_tabular_upload(file, PIECE_RATE_HEADER_MAP)
@@ -545,6 +907,7 @@ def import_piece_rates(
     updated = 0
     skipped = 0
     errors: list[str] = []
+    row_results: list[ImportRowResult] = []
 
     for row_num, data in rows:
         product_key = _cell_str(data.get("product_key"))
@@ -554,80 +917,178 @@ def import_piece_rates(
         )
         unit_price = _parse_positive_price(data.get("unit_price"))
         workshop = _cell_str(data.get("workshop"))
-        remark = _cell_str(data.get("remark")) or None
-        is_active = _parse_bool(data.get("is_active"), default=True)
+        remark_raw = _cell_str(data.get("remark")) if "remark" in data else ""
+        is_active_raw = _cell_str(data.get("is_active")) if "is_active" in data else ""
+        row_key = f"{product_key}/{process_type or proc_raw}"
 
         if not product_key:
+            msg = f"第 {row_num} 行：品名为空"
             skipped += 1
-            errors.append(f"第 {row_num} 行：品名为空")
+            errors.append(msg)
+            row_results.append(ImportRowResult(row=row_num, action="error", key=row_key, message=msg))
             continue
         if process_type not in VALID_PROCESS_TYPES:
+            msg = f"第 {row_num} 行：工序类型非法（{data.get('process_type')}）"
             skipped += 1
-            errors.append(f"第 {row_num} 行：工序类型非法（{data.get('process_type')}）")
+            errors.append(msg)
+            row_results.append(ImportRowResult(row=row_num, action="error", key=row_key, message=msg))
             continue
         if unit_price is None:
+            msg = f"第 {row_num} 行：单价必须为正数（{data.get('unit_price')}）"
             skipped += 1
-            errors.append(f"第 {row_num} 行：单价必须为正数（{data.get('unit_price')}）")
+            errors.append(msg)
+            row_results.append(ImportRowResult(row=row_num, action="error", key=row_key, message=msg))
             continue
 
         key = (product_key, process_type, workshop)
         existing = existing_map.get(key)
         if existing is not None:
             existing.unit_price = unit_price
-            existing.is_active = is_active
-            if remark is not None:
-                existing.remark = remark
+            if is_active_raw != "":
+                existing.is_active = _parse_bool(data.get("is_active"), default=existing.is_active)
+            if remark_raw != "":
+                existing.remark = remark_raw
             existing.updated_at = utc_now()
             updated += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="update", key=row_key, message="更新工价")
+            )
         else:
             rate = PieceRate(
                 product_key=product_key,
                 process_type=process_type,
                 unit_price=unit_price,
                 workshop=workshop,
-                is_active=is_active,
-                remark=remark,
+                is_active=_parse_bool(data.get("is_active"), default=True)
+                if is_active_raw != ""
+                else True,
+                remark=remark_raw or None,
             )
             db.add(rate)
             existing_map[key] = rate
             created += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="create", key=row_key, message="新增工价")
+            )
 
-    db.commit()
-    return MasterDataImportResult(created=created, updated=updated, skipped=skipped, errors=errors)
+    if dry_run:
+        db.rollback()
+    else:
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.piece_rate.import",
+            resource_type="piece_rate",
+            summary=f"导入工价主数据：新增 {created}，更新 {updated}，跳过 {skipped}",
+            request=request,
+        )
+        db.commit()
+
+    return MasterDataImportResult(
+        created=created,
+        updated=updated,
+        skipped=skipped,
+        dry_run=dry_run,
+        errors=errors,
+        rows=row_results,
+    )
 
 
 # ===== Spec Vocabularies =====
-@router.get("/vocabularies", response_model=list[SpecVocabularyOut])
+@router.get("/vocabularies", response_model=SpecVocabularyListResponse)
 def list_vocabularies(
+    q: str | None = Query(default=None),
+    keyword: str | None = Query(default=None),
     vocab_type: str | None = Query(default=None),
     category: str | None = Query(default=None),
-    keyword: str | None = Query(default=None),
+    is_active: bool | None = Query(default=None),
+    sort: Literal["priority", "raw_pattern", "vocab_type", "updated_at"] = Query(
+        default="priority"
+    ),
+    order: Literal["asc", "desc"] = Query(default="desc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> list[SpecVocabularyOut]:
+) -> SpecVocabularyListResponse:
     stmt = select(SpecVocabulary)
     if vocab_type and vocab_type in VALID_VOCAB_TYPES:
         stmt = stmt.where(SpecVocabulary.vocab_type == vocab_type)
     if category and category in VALID_VOCAB_CATEGORIES:
         stmt = stmt.where(SpecVocabulary.category == category)
-    if keyword and keyword.strip():
-        kw = f"%{keyword.strip()}%"
+    if is_active is not None:
+        stmt = stmt.where(SpecVocabulary.is_active.is_(is_active))
+    search = q if q is not None else keyword
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
         stmt = stmt.where(
             or_(
                 SpecVocabulary.raw_pattern.ilike(kw),
                 SpecVocabulary.canonical_value.ilike(kw),
             )
         )
+
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    sort_col = {
+        "priority": SpecVocabulary.priority,
+        "raw_pattern": SpecVocabulary.raw_pattern,
+        "vocab_type": SpecVocabulary.vocab_type,
+        "updated_at": SpecVocabulary.updated_at,
+    }[sort]
+    order_expr = sort_col.desc() if order == "desc" else sort_col.asc()
     rows = db.scalars(
-        stmt.order_by(SpecVocabulary.priority.desc(), SpecVocabulary.id.asc())
+        stmt.order_by(order_expr, SpecVocabulary.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     ).all()
-    return [SpecVocabularyOut.model_validate(r) for r in rows]
+    return SpecVocabularyListResponse(
+        items=[SpecVocabularyOut.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/vocabularies/export")
+def export_vocabularies(
+    request: Request,
+    format: Literal["xlsx", "csv"] | None = Query(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    fmt = _resolve_export_format(db, format)
+    rows = db.scalars(
+        select(SpecVocabulary).order_by(SpecVocabulary.priority.desc(), SpecVocabulary.id.asc())
+    ).all()
+    headers = ["vocab_type", "category", "raw_pattern", "canonical_value", "priority", "is_active"]
+    data = [
+        [
+            r.vocab_type,
+            r.category,
+            r.raw_pattern,
+            r.canonical_value or "",
+            r.priority,
+            "1" if r.is_active else "0",
+        ]
+        for r in rows
+    ]
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.vocabulary.export",
+        resource_type="vocabulary",
+        summary=f"导出词表主数据 ({len(rows)} 条, {fmt})",
+        request=request,
+    )
+    db.commit()
+    return _build_export_response(headers, data, fmt=fmt, filename_prefix="vocabularies")
 
 
 @router.post("/vocabularies", response_model=SpecVocabularyOut, status_code=status.HTTP_201_CREATED)
 def create_vocabulary(
     payload: SpecVocabularyCreate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> SpecVocabularyOut:
     raw_pattern = payload.raw_pattern.strip()
@@ -639,6 +1100,9 @@ def create_vocabulary(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="别名规则必须填写规范值 (canonical_value)",
         )
+    regex_err = _validate_alias_regex(payload.vocab_type, raw_pattern)
+    if regex_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=regex_err)
 
     existing = db.scalar(
         select(SpecVocabulary).where(
@@ -661,6 +1125,24 @@ def create_vocabulary(
         is_active=payload.is_active,
     )
     db.add(vocab)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"词条已存在：{payload.vocab_type} / {raw_pattern}",
+        ) from exc
+
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.vocabulary.create",
+        resource_type="vocabulary",
+        resource_id=str(vocab.id),
+        summary=f"新增词条 {vocab.vocab_type}/{vocab.raw_pattern}",
+        request=request,
+    )
     db.commit()
     db.refresh(vocab)
     return SpecVocabularyOut.model_validate(vocab)
@@ -670,7 +1152,8 @@ def create_vocabulary(
 def update_vocabulary(
     vocab_id: int,
     payload: SpecVocabularyUpdate,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> SpecVocabularyOut:
     vocab = db.get(SpecVocabulary, vocab_id)
@@ -693,6 +1176,9 @@ def update_vocabulary(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="别名规则必须填写规范值 (canonical_value)",
         )
+    regex_err = _validate_alias_regex(new_type, new_pattern)
+    if regex_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=regex_err)
 
     if (new_type, new_pattern) != (vocab.vocab_type, vocab.raw_pattern):
         conflict = db.scalar(
@@ -718,29 +1204,99 @@ def update_vocabulary(
         vocab.is_active = payload.is_active
 
     vocab.updated_at = utc_now()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"词条已存在：{new_type} / {new_pattern}",
+        ) from exc
+
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.vocabulary.update",
+        resource_type="vocabulary",
+        resource_id=str(vocab.id),
+        summary=f"更新词条 {vocab.vocab_type}/{vocab.raw_pattern}",
+        request=request,
+    )
     db.commit()
     db.refresh(vocab)
     return SpecVocabularyOut.model_validate(vocab)
 
 
-@router.delete("/vocabularies/{vocab_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/vocabularies/{vocab_id}")
 def delete_vocabulary(
     vocab_id: int,
-    _admin: User = Depends(require_admin),
+    request: Request,
+    hard: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> Response:
+) -> dict[str, Any]:
     vocab = db.get(SpecVocabulary, vocab_id)
     if vocab is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="词表记录不存在")
+
+    if not hard:
+        vocab.is_active = False
+        vocab.updated_at = utc_now()
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.vocabulary.disable",
+            resource_type="vocabulary",
+            resource_id=str(vocab.id),
+            summary=f"停用词条 {vocab.vocab_type}/{vocab.raw_pattern}",
+            request=request,
+        )
+        db.commit()
+        return {"ok": True, "action": "disabled"}
+
+    if vocab.canonical_value:
+        img_ref = db.scalar(
+            select(SubmissionImage.id)
+            .where(SubmissionImage.normalized_product == vocab.canonical_value)
+            .limit(1)
+        )
+        rec_ref = (
+            img_ref
+            if img_ref is not None
+            else db.scalar(
+                select(WorkRecord.id)
+                .where(WorkRecord.product_spec == vocab.canonical_value)
+                .limit(1)
+            )
+        )
+        if rec_ref is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该词条已被历史单据引用，仅允许停用，不可物理删除",
+            )
+
+    v_type = vocab.vocab_type
+    v_pattern = vocab.raw_pattern
     db.delete(vocab)
+    log_audit(
+        db,
+        actor_id=admin.id,
+        action="master.vocabulary.delete",
+        resource_type="vocabulary",
+        resource_id=str(vocab_id),
+        summary=f"物理删除词条 {v_type}/{v_pattern}",
+        request=request,
+    )
     db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return {"ok": True, "action": "deleted"}
 
 
 @router.post("/vocabularies/import", response_model=MasterDataImportResult)
 def import_vocabularies(
+    request: Request,
     file: UploadFile = File(...),
-    _admin: User = Depends(require_admin),
+    dry_run: bool = Query(default=False),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
     rows = _read_tabular_upload(file, VOCAB_HEADER_MAP)
@@ -752,67 +1308,142 @@ def import_vocabularies(
     updated = 0
     skipped = 0
     errors: list[str] = []
+    row_results: list[ImportRowResult] = []
 
     for row_num, data in rows:
         type_raw = _cell_str(data.get("vocab_type")).lower()
         vocab_type = VOCAB_TYPE_ALIASES.get(type_raw) or VOCAB_TYPE_ALIASES.get(
             _cell_str(data.get("vocab_type"))
         )
-        cat_raw = _cell_str(data.get("category")).lower()
-        category = (
-            CATEGORY_ALIASES.get(cat_raw)
-            or CATEGORY_ALIASES.get(_cell_str(data.get("category")))
-            or "product"
+        cat_raw_cell = _cell_str(data.get("category")) if "category" in data else ""
+        category_parsed = (
+            CATEGORY_ALIASES.get(cat_raw_cell.lower()) or CATEGORY_ALIASES.get(cat_raw_cell)
+            if cat_raw_cell != ""
+            else None
         )
         raw_pattern = _cell_str(data.get("raw_pattern"))
-        canonical = _cell_str(data.get("canonical_value")) or None
-        is_active = _parse_bool(data.get("is_active"), default=True)
+        canonical_raw = _cell_str(data.get("canonical_value")) if "canonical_value" in data else ""
+        is_active_raw = _cell_str(data.get("is_active")) if "is_active" in data else ""
+        prio_raw = _cell_str(data.get("priority")) if "priority" in data else ""
+        row_key = f"{vocab_type or type_raw}/{raw_pattern}"
 
-        prio_raw = _cell_str(data.get("priority"))
-        if prio_raw == "":
-            priority = 100
-        else:
+        priority_parsed: int | None = None
+        if prio_raw != "":
             try:
-                priority = int(float(prio_raw))
+                priority_parsed = int(float(prio_raw))
             except ValueError:
+                msg = f"第 {row_num} 行：优先级必须为整数（{prio_raw}）"
                 skipped += 1
-                errors.append(f"第 {row_num} 行：优先级必须为整数（{prio_raw}）")
+                errors.append(msg)
+                row_results.append(
+                    ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+                )
                 continue
 
         if vocab_type not in VALID_VOCAB_TYPES:
+            msg = f"第 {row_num} 行：词条类型非法（{data.get('vocab_type')}）"
             skipped += 1
-            errors.append(f"第 {row_num} 行：词条类型非法（{data.get('vocab_type')}）")
+            errors.append(msg)
+            row_results.append(
+                ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+            )
             continue
         if not raw_pattern:
+            msg = f"第 {row_num} 行：匹配原文为空"
             skipped += 1
-            errors.append(f"第 {row_num} 行：匹配原文为空")
+            errors.append(msg)
+            row_results.append(
+                ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+            )
             continue
-        if vocab_type == "alias_rule" and not canonical:
+
+        regex_err = _validate_alias_regex(vocab_type, raw_pattern)
+        if regex_err:
+            msg = f"第 {row_num} 行：{regex_err}"
             skipped += 1
-            errors.append(f"第 {row_num} 行：别名规则缺少规范值（{raw_pattern}）")
+            errors.append(msg)
+            row_results.append(
+                ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+            )
             continue
 
         key = (vocab_type, raw_pattern)
         existing = existing_map.get(key)
         if existing is not None:
-            existing.category = category
-            existing.canonical_value = canonical
-            existing.priority = priority
-            existing.is_active = is_active
+            effective_canonical = canonical_raw or existing.canonical_value
+            if vocab_type == "alias_rule" and not effective_canonical:
+                msg = f"第 {row_num} 行：别名规则缺少规范值（{raw_pattern}）"
+                skipped += 1
+                errors.append(msg)
+                row_results.append(
+                    ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+                )
+                continue
+            if category_parsed is not None:
+                existing.category = category_parsed
+            if canonical_raw != "":
+                existing.canonical_value = canonical_raw
+            if priority_parsed is not None:
+                existing.priority = priority_parsed
+            if is_active_raw != "":
+                existing.is_active = _parse_bool(data.get("is_active"), default=existing.is_active)
             existing.updated_at = utc_now()
             updated += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="update", key=row_key, message="更新词条")
+            )
         else:
+            canonical = canonical_raw or None
+            if vocab_type == "alias_rule" and not canonical:
+                msg = f"第 {row_num} 行：别名规则缺少规范值（{raw_pattern}）"
+                skipped += 1
+                errors.append(msg)
+                row_results.append(
+                    ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
+                )
+                continue
             vocab = SpecVocabulary(
                 vocab_type=vocab_type,
-                category=category,
+                category=category_parsed or "product",
                 raw_pattern=raw_pattern,
                 canonical_value=canonical,
-                priority=priority,
-                is_active=is_active,
+                priority=priority_parsed if priority_parsed is not None else 100,
+                is_active=_parse_bool(data.get("is_active"), default=True)
+                if is_active_raw != ""
+                else True,
             )
             db.add(vocab)
             existing_map[key] = vocab
             created += 1
+            row_results.append(
+                ImportRowResult(row=row_num, action="create", key=row_key, message="新增词条")
+            )
 
-    db.commit()
-    return MasterDataImportResult(created=created, updated=updated, skipped=skipped, errors=errors)
+    if dry_run:
+        db.rollback()
+    else:
+        log_audit(
+            db,
+            actor_id=admin.id,
+            action="master.vocabulary.import",
+            resource_type="vocabulary",
+            summary=f"导入词表主数据：新增 {created}，更新 {updated}，跳过 {skipped}",
+            request=request,
+        )
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="导入数据中存在重复词条冲突",
+            ) from exc
+
+    return MasterDataImportResult(
+        created=created,
+        updated=updated,
+        skipped=skipped,
+        dry_run=dry_run,
+        errors=errors,
+        rows=row_results,
+    )

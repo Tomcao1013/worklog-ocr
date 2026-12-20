@@ -5,7 +5,6 @@ from typing import Any
 
 from app.services.ocr.schema import RawSheetExtraction
 from app.services.reconcile.arithmetic_checks import (
-    QTY_TOLERANCE,
     check_sheet_arithmetic,
     compute_amount,
     resolve_authoritative_quantity,
@@ -135,12 +134,41 @@ def _compute_triage_status(
     return status, error_count, warning_count, unresolved_errors, unresolved_warnings
 
 
+def _check_workload_high(
+    upper_sum: float | None,
+    workload_high_warning_threshold: float,
+) -> list[FlagItem]:
+    if upper_sum is not None and upper_sum > workload_high_warning_threshold:
+        return [
+            FlagItem(
+                code="WORKLOAD_HIGH_WARNING",
+                severity="warning",
+                field="upper_grand_total",
+                message=(
+                    f"单页上表产量合计（{upper_sum:g}）超过预警阈值"
+                    f"（{workload_high_warning_threshold:g}），请核对原图"
+                ),
+                meta={
+                    "upper_sum": upper_sum,
+                    "threshold": workload_high_warning_threshold,
+                },
+            )
+        ]
+    return []
+
+
 def reconcile_extracted_sheet(
     extracted: RawSheetExtraction,
     master: MasterDataContext,
     preprocess_meta: dict[str, Any] | None = None,
     low_conf_threshold: float = 0.85,
     default_unit: str = "条",
+    *,
+    workload_high_warning_threshold: float = 500.0,
+    max_reasonable_price: float = 50.0,
+    price_tolerance: float = 0.01,
+    qty_tolerance: float = 0.01,
+    auto_verify_green: bool = True,
 ) -> ReconciledSheet:
     """Reconcile a raw L2 extraction payload into a validated L3 ReconciledSheet."""
     sheet_flags: list[FlagItem] = []
@@ -151,7 +179,7 @@ def reconcile_extracted_sheet(
                 code="LOW_RESOLUTION",
                 severity="warning",
                 field="image",
-                message="图片短边低于 800px，建议肉眼核对清晰度或重新拍摄",
+                message="图片分辨率偏低，建议肉眼核对清晰度或重新拍摄",
             )
         )
 
@@ -179,7 +207,10 @@ def reconcile_extracted_sheet(
     )
     sheet_flags.extend(spec_flags)
 
-    valid_candidates, suspicious_flags = filter_price_candidates(extracted.red_ink_candidates)
+    valid_candidates, suspicious_flags = filter_price_candidates(
+        extracted.red_ink_candidates,
+        max_reasonable_price=max_reasonable_price,
+    )
     sheet_flags.extend(suspicious_flags)
 
     main_unit_price, main_price_flags = arbitrate_main_price(
@@ -237,6 +268,7 @@ def reconcile_extracted_sheet(
         quantity, quantity_source, qty_flags = resolve_authoritative_quantity(
             row.row_total,
             row.daily_cells,
+            qty_tolerance=qty_tolerance,
         )
         flags.extend(qty_flags)
 
@@ -251,6 +283,7 @@ def reconcile_extracted_sheet(
                 process_type,
                 workshop,
                 master.piece_rates,
+                price_tolerance=price_tolerance,
             )
         )
 
@@ -364,8 +397,15 @@ def reconcile_extracted_sheet(
             )
         )
 
-    process_sums, arith_flags = check_sheet_arithmetic(records, upper_grand_total)
+    process_sums, arith_flags = check_sheet_arithmetic(
+        records,
+        upper_grand_total,
+        qty_tolerance=qty_tolerance,
+    )
     sheet_flags.extend(arith_flags)
+    sheet_flags.extend(
+        _check_workload_high(process_sums.get("upper_sum"), workload_high_warning_threshold)
+    )
 
     triage_status, _, _, _, _ = _compute_triage_status(sheet_flags, [r.flags for r in records])
 
@@ -384,7 +424,7 @@ def reconcile_extracted_sheet(
         records=records,
         sheet_flags=sheet_flags,
         triage_status=triage_status,
-        auto_verify_eligible=(triage_status == "green"),
+        auto_verify_eligible=(triage_status == "green" and auto_verify_green),
         process_sums=process_sums,
     )
 
@@ -394,8 +434,15 @@ def revalidate_sheet_state(
     master: MasterDataContext,
     low_conf_threshold: float = 0.85,
     default_unit: str = "条",
+    *,
+    workload_high_warning_threshold: float = 500.0,
+    max_reasonable_price: float = 50.0,
+    price_tolerance: float = 0.01,
+    qty_tolerance: float = 0.01,
+    auto_verify_green: bool = True,
 ) -> SheetValidationResult:
     """Re-run deterministic L3 validation and enrichment on editable sheet state."""
+    del max_reasonable_price  # kept in signature for parity with EffectiveConfig
     sheet_flags: list[FlagItem] = []
 
     if sheet_input.ocr_failed:
@@ -413,7 +460,7 @@ def revalidate_sheet_state(
                 code="LOW_RESOLUTION",
                 severity="warning",
                 field="image",
-                message="图片短边低于 800px，建议肉眼核对清晰度或重新拍摄",
+                message="图片分辨率偏低，建议肉眼核对清晰度或重新拍摄",
             )
         )
 
@@ -511,7 +558,7 @@ def revalidate_sheet_state(
 
         if rec.quantity is not None and daily_cells:
             daily_sum, valid_count = sum_valid_daily_cells(daily_cells)
-            if valid_count > 0 and abs(daily_sum - rec.quantity) > QTY_TOLERANCE:
+            if valid_count > 0 and abs(daily_sum - rec.quantity) > qty_tolerance:
                 flags.append(
                     FlagItem(
                         code="ROW_SUM_MISMATCH",
@@ -533,6 +580,7 @@ def revalidate_sheet_state(
                 process_type,
                 workshop,
                 master.piece_rates,
+                price_tolerance=price_tolerance,
             )
         )
 
@@ -605,8 +653,12 @@ def revalidate_sheet_state(
     process_sums, arith_flags = check_sheet_arithmetic(
         enriched_records,
         sheet_input.upper_grand_total,
+        qty_tolerance=qty_tolerance,
     )
     sheet_flags.extend(arith_flags)
+    sheet_flags.extend(
+        _check_workload_high(process_sums.get("upper_sum"), workload_high_warning_threshold)
+    )
 
     triage_status, error_count, warning_count, unresolved_errors, unresolved_warnings = (
         _compute_triage_status(
@@ -624,7 +676,7 @@ def revalidate_sheet_state(
         records=enriched_records,
         date_columns=date_columns,
         triage_status=triage_status,
-        auto_verify_eligible=(triage_status == "green"),
+        auto_verify_eligible=(triage_status == "green" and auto_verify_green),
         error_count=error_count,
         warning_count=warning_count,
         unresolved_error_count=unresolved_errors,

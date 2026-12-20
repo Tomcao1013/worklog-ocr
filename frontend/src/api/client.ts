@@ -31,6 +31,60 @@ export class ApiError extends Error {
   }
 }
 
+export function extractErrorDetail(data: unknown, fallback: string): string {
+  if (typeof data === 'string' && data.trim()) {
+    return data.trim()
+  }
+  if (data && typeof data === 'object' && 'detail' in data) {
+    const detail = (data as { detail: unknown }).detail
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail.trim()
+    }
+    if (Array.isArray(detail) && detail.length > 0) {
+      const messages = detail
+        .map((item) => {
+          if (typeof item === 'string') return item
+          if (item && typeof item === 'object') {
+            const msg = 'msg' in item && typeof item.msg === 'string' ? item.msg : ''
+            const loc =
+              'loc' in item && Array.isArray(item.loc)
+                ? item.loc
+                    .filter((part: unknown) => part !== 'body')
+                    .map(String)
+                    .join('.')
+                : ''
+            if (loc && msg) return `${loc}: ${msg}`
+            return msg
+          }
+          return ''
+        })
+        .filter(Boolean)
+      if (messages.length > 0) {
+        return messages.join('；')
+      }
+    }
+    if (detail && typeof detail === 'object') {
+      if ('detail' in detail && typeof (detail as { detail: unknown }).detail === 'string') {
+        return (detail as { detail: string }).detail
+      }
+      if ('message' in detail && typeof (detail as { message: unknown }).message === 'string') {
+        return (detail as { message: string }).message
+      }
+    }
+  }
+  return fallback
+}
+
+async function parseErrorResponse(response: Response, fallback: string): Promise<{ detail: string; data: unknown }> {
+  const contentType = response.headers.get('content-type') || ''
+  const isJson = contentType.includes('application/json')
+  const data = isJson ? await response.json().catch(() => null) : await response.text().catch(() => null)
+  return {
+    detail: extractErrorDetail(data, fallback),
+    data,
+  }
+}
+
 interface RequestOptions extends Omit<RequestInit, 'body'> {
   body?: unknown
   skipAuthRedirect?: boolean
@@ -69,10 +123,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   const data = isJson ? await response.json().catch(() => null) : await response.text().catch(() => null)
 
   if (!response.ok) {
-    const detail =
-      data && typeof data === 'object' && 'detail' in data && typeof (data as { detail: unknown }).detail === 'string'
-        ? (data as { detail: string }).detail
-        : `请求失败 (${response.status})`
+    const detail = extractErrorDetail(data, `请求失败 (${response.status})`)
     throw new ApiError(detail, response.status, data)
   }
 
@@ -92,7 +143,8 @@ export async function fetchAuthenticatedBlobUrl(path: string, signal?: AbortSign
     throw new ApiError('登录已过期，请重新登录', 401)
   }
   if (!response.ok) {
-    throw new ApiError(`图片加载失败 (${response.status})`, response.status)
+    const { detail, data } = await parseErrorResponse(response, `图片加载失败 (${response.status})`)
+    throw new ApiError(detail, response.status, data)
   }
   const blob = await response.blob()
   return URL.createObjectURL(blob)
@@ -111,7 +163,8 @@ export async function downloadAuthenticatedCsv(path: string, fallbackFilename: s
     throw new ApiError('登录已过期，请重新登录', 401)
   }
   if (!response.ok) {
-    throw new ApiError(`导出失败 (${response.status})`, response.status)
+    const { detail, data } = await parseErrorResponse(response, `导出失败 (${response.status})`)
+    throw new ApiError(detail, response.status, data)
   }
   const blob = await response.blob()
   const disposition = response.headers.get('content-disposition') || ''

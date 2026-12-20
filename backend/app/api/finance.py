@@ -1,8 +1,9 @@
 import json
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -11,12 +12,14 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
-from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import ColumnElement, func, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -24,26 +27,35 @@ from app.core.deps import require_finance
 from app.models import (
     Employee,
     Submission,
+    SubmissionCounter,
     SubmissionImage,
+    SubmissionReviewEvent,
     User,
     WorkRecord,
     WorkRecordDailyCell,
     utc_now,
 )
 from app.schemas import (
+    FinanceMonthSummary,
+    FinanceSubmissionListItem,
     FinanceSubmissionListResponse,
+    FinanceSummaryItem,
+    FinanceSummaryOut,
     StatusCounts,
     SubmissionCreate,
     SubmissionDetail,
-    SubmissionListItem,
     SubmissionStatus,
     SubmissionUpdate,
 )
+from app.services.audit import log_audit
+from app.services.exporter import build_csv_response, build_xlsx_response
 from app.services.ocr.preprocess import preprocess_image
 from app.services.ocr_pipeline import run_image_ocr_pipeline
+from app.services.ocr_recovery import reset_image_for_reprocess
 from app.services.reconcile.arithmetic_checks import compute_amount
 from app.services.reconcile.price_arbiter import to_price_decimal
-from app.services.serializers import serialize_submission_detail
+from app.services.serializers import load_exported_at_map, serialize_submission_detail
+from app.services.settings_service import SettingsService
 from app.services.validation import (
     compute_is_manually_edited,
     compute_overall_triage_summary,
@@ -56,22 +68,22 @@ router = APIRouter(prefix="/finance", tags=["finance"])
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
-MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20MB
 EDITABLE_STATUSES = {"draft", "rejected"}
 
 
 def _generate_submission_no(db: Session) -> str:
-    today_str = datetime.now().strftime("%Y%m%d")
-    prefix = f"SUB-{today_str}-"
-    existing_nos = db.scalars(
-        select(Submission.submission_no).where(Submission.submission_no.like(f"{prefix}%"))
-    ).all()
-    max_seq = 0
-    for no in existing_nos:
-        suffix = no[len(prefix) :]
-        if suffix.isdigit():
-            max_seq = max(max_seq, int(suffix))
-    return f"{prefix}{max_seq + 1:03d}"
+    date_key = datetime.now(UTC).strftime("%Y%m%d")
+    stmt = (
+        sqlite_insert(SubmissionCounter)
+        .values(date_key=date_key, seq=1)
+        .on_conflict_do_update(
+            index_elements=[SubmissionCounter.date_key],
+            set_={"seq": SubmissionCounter.seq + 1},
+        )
+        .returning(SubmissionCounter.seq)
+    )
+    seq = db.execute(stmt).scalar_one()
+    return f"SUB-{date_key}-{seq:04d}"
 
 
 def _load_owned_submission(db: Session, submission_id: int, user_id: int) -> Submission:
@@ -82,6 +94,7 @@ def _load_owned_submission(db: Session, submission_id: int, user_id: int) -> Sub
             selectinload(Submission.reviewer),
             selectinload(Submission.images),
             selectinload(Submission.records).selectinload(WorkRecord.daily_cells),
+            selectinload(Submission.review_events).selectinload(SubmissionReviewEvent.actor),
         )
         .where(Submission.id == submission_id)
         .execution_options(populate_existing=True)
@@ -106,67 +119,161 @@ def _unlink_safe(rel_path: str | None) -> None:
             pass
 
 
-def _sum_submission_amount(records: list[WorkRecord]) -> float:
-    total = sum(
-        (Decimal(str(r.amount)) for r in records if r.amount is not None),
-        Decimal(0),
+def _sum_submission_amount(records: list[WorkRecord]) -> Decimal:
+    return sum((r.amount for r in records if r.amount is not None), Decimal(0))
+
+
+def _status_counts(db: Session, *filters: ColumnElement[bool]) -> StatusCounts:
+    rows = db.execute(
+        select(Submission.status, func.count(Submission.id))
+        .where(*filters)
+        .group_by(Submission.status)
     )
-    return float(total)
+    counts = {st: cnt for st, cnt in rows}
+    return StatusCounts(all=sum(counts.values()), **counts)
+
+
+@router.get("/summary", response_model=FinanceSummaryOut)
+def get_my_summary(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    current_user: User = Depends(require_finance),
+    db: Session = Depends(get_db),
+) -> FinanceSummaryOut:
+    month = month or datetime.now().astimezone().strftime("%Y-%m")
+    try:
+        first = date.fromisoformat(f"{month}-01")
+        next_month = date(first.year + first.month // 12, first.month % 12 + 1, 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="月份无效，请使用 YYYY-MM 格式") from exc
+
+    owner = Submission.uploader_id == current_user.id
+    counts = _status_counts(db, owner)
+
+    def items(state: SubmissionStatus, *order_by: ColumnElement) -> list[FinanceSummaryItem]:
+        rows = db.scalars(
+            select(Submission)
+            .where(owner, Submission.status == state)
+            .options(
+                selectinload(Submission.images).load_only(SubmissionImage.id),
+                selectinload(Submission.records).load_only(WorkRecord.id),
+            )
+            .order_by(*order_by)
+            .limit(5)
+        )
+        return [
+            FinanceSummaryItem(
+                id=sub.id,
+                submission_no=sub.submission_no,
+                work_date=sub.work_date,
+                status=state,
+                image_count=len(sub.images),
+                record_count=len(sub.records),
+                review_comment=sub.review_comment,
+                submitted_at=sub.submitted_at,
+                reviewed_at=sub.reviewed_at,
+                updated_at=sub.updated_at,
+            )
+            for sub in rows
+        ]
+
+    approved = db.scalars(
+        select(Submission)
+        .where(
+            owner,
+            Submission.status == "approved",
+            Submission.work_date >= first,
+            Submission.work_date < next_month,
+        )
+        .options(
+            load_only(Submission.id),
+            selectinload(Submission.records).load_only(WorkRecord.amount),
+        )
+    ).all()
+    exported = load_exported_at_map(db, [sub.id for sub in approved])
+    approved_amount = sum(_sum_submission_amount(sub.records) for sub in approved)
+    return FinanceSummaryOut(
+        rejected_count=counts.rejected,
+        draft_count=counts.draft,
+        pending_review_count=counts.pending_review,
+        rejected=items("rejected", Submission.reviewed_at.desc(), Submission.id.desc()),
+        drafts=items("draft", Submission.updated_at.desc(), Submission.id.desc()),
+        pending=items("pending_review", Submission.submitted_at.asc(), Submission.id.asc()),
+        month=FinanceMonthSummary(
+            month=month,
+            approved_count=len(approved),
+            approved_amount=float(approved_amount),
+            unexported_count=len(approved) - len(exported),
+        ),
+    )
 
 
 @router.get("/submissions", response_model=FinanceSubmissionListResponse)
 def list_my_submissions(
     status_filter: SubmissionStatus | None = Query(default=None, alias="status"),
+    keyword: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     current_user: User = Depends(require_finance),
     db: Session = Depends(get_db),
 ) -> FinanceSubmissionListResponse:
-    count_rows = db.execute(
-        select(Submission.status, func.count(Submission.id))
-        .where(Submission.uploader_id == current_user.id)
-        .group_by(Submission.status)
-    ).all()
-    counts_dict = {st: cnt for st, cnt in count_rows}
-    status_counts = StatusCounts(
-        all=sum(counts_dict.values()),
-        draft=counts_dict.get("draft", 0),
-        pending_review=counts_dict.get("pending_review", 0),
-        approved=counts_dict.get("approved", 0),
-        rejected=counts_dict.get("rejected", 0),
-    )
+    filter_clauses = [Submission.uploader_id == current_user.id]
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        filter_clauses.append(
+            or_(Submission.submission_no.ilike(like), Submission.remark.ilike(like))
+        )
+    if date_from is not None:
+        filter_clauses.append(Submission.work_date >= date_from)
+    if date_to is not None:
+        filter_clauses.append(Submission.work_date <= date_to)
 
-    base_stmt = select(Submission).where(Submission.uploader_id == current_user.id)
+    status_counts = _status_counts(db, *filter_clauses)
+
+    base_stmt = select(Submission).where(*filter_clauses)
     if status_filter is not None:
         base_stmt = base_stmt.where(Submission.status == status_filter)
 
     total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     rows = db.scalars(
-        base_stmt.options(selectinload(Submission.images), selectinload(Submission.records))
+        base_stmt.options(
+            selectinload(Submission.reviewer),
+            selectinload(Submission.images),
+            selectinload(Submission.records),
+        )
         .order_by(Submission.updated_at.desc(), Submission.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
 
+    exported = load_exported_at_map(db, [sub.id for sub in rows])
     items = [
-        SubmissionListItem(
+        FinanceSubmissionListItem(
             id=sub.id,
             submission_no=sub.submission_no,
             work_date=sub.work_date,
             remark=sub.remark or "",
             status=sub.status,  # type: ignore[arg-type]
+            version=sub.version,
+            reviewer_name=sub.reviewer.display_name if sub.reviewer else None,
             review_comment=sub.review_comment,
             submitted_at=sub.submitted_at,
             reviewed_at=sub.reviewed_at,
+            exported_at=exported.get(sub.id),
             created_at=sub.created_at,
             updated_at=sub.updated_at,
             image_count=len(sub.images),
             record_count=len(sub.records),
             manually_edited_count=sum(1 for r in sub.records if r.is_manually_edited),
             verified_count=sum(1 for r in sub.records if r.is_verified),
-            total_amount=_sum_submission_amount(list(sub.records)),
+            total_amount=float(_sum_submission_amount(sub.records)),
             sheet_count=sum(1 for img in sub.images if img.sheet_no),
             triage_summary=compute_overall_triage_summary(list(sub.images)),
+            ocr_failed_count=sum(1 for img in sub.images if img.ocr_status == "failed"),
+            ocr_processing_count=sum(
+                1 for img in sub.images if img.ocr_status in ("pending", "processing")
+            ),
         )
         for sub in rows
     ]
@@ -215,6 +322,7 @@ async def upload_submission_images(
     if not files:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请至少选择一张图片")
 
+    eff = SettingsService.get_effective(db)
     upload_root = settings.resolved_upload_dir
     sub_dir = datetime.now().strftime("%Y/%m")
     target_dir = upload_root / sub_dir
@@ -254,10 +362,11 @@ async def upload_submission_images(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=f"文件 {orig_name} 为空"
             )
-        if len(data) > MAX_IMAGE_BYTES:
+        if len(data) > eff.upload_max_image_bytes:
+            max_mb = eff.upload_max_image_bytes / (1024 * 1024)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"文件 {orig_name} 超过 20MB 限制",
+                detail=f"文件 {orig_name} 超过 {max_mb:.1f}MB 限制",
             )
 
         uid = uuid.uuid4().hex[:12]
@@ -273,7 +382,8 @@ async def upload_submission_images(
             preprocess_res = preprocess_image(
                 orig_full_path,
                 proc_full_path,
-                max_edge=settings.OCR_IMAGE_MAX_EDGE,
+                max_edge=eff.ocr_image_max_edge,
+                low_res_short_edge=eff.low_res_short_edge,
             )
         except Exception as exc:
             _unlink_safe(orig_rel_path)
@@ -290,7 +400,7 @@ async def upload_submission_images(
             original_filename=orig_name,
             sort_order=next_sort,
             preprocess_meta_json=json.dumps(preprocess_res.model_dump(), ensure_ascii=False),
-            ocr_provider=settings.OCR_PROVIDER,
+            ocr_provider=eff.ocr_provider,
             ocr_status="pending",
             triage_status="yellow",
         )
@@ -330,11 +440,8 @@ def reprocess_submission_image(
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="原图不存在")
 
-    target.ocr_status = "pending"
-    target.triage_status = "yellow"
+    reset_image_for_reprocess(target)
     target.ocr_raw_json = None
-    target.sheet_flags_json = None
-    target.resolved_sheet_flags_json = json.dumps([], ensure_ascii=False)
     submission.updated_at = utc_now()
     db.commit()
 
@@ -400,7 +507,13 @@ def update_submission(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="仅草稿或已退回状态的单据允许修改",
         )
+    if payload.version is not None and payload.version != submission.version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该提交单已被其他窗口修改，请刷新后重试",
+        )
 
+    eff = SettingsService.get_effective(db)
     if payload.work_date is not None:
         submission.work_date = payload.work_date
     if payload.remark is not None:
@@ -432,19 +545,23 @@ def update_submission(
 
     for idx, item in enumerate(payload.records):
         image_id = item.image_id if item.image_id in valid_image_ids else None
+        existing_rec = existing_map.get(item.id) if item.id is not None else None
         staff_code = (item.staff_code or "").strip()
         staff_name = (item.staff_name or "").strip()
         workshop = (item.workshop or "").strip()
         if staff_code in active_employees:
             emp = active_employees[staff_code]
-            if not staff_name:
+            code_changed = existing_rec is not None and existing_rec.staff_code != staff_code
+            user_kept_old_name = existing_rec is not None and staff_name == (existing_rec.staff_name or "")
+            if not staff_name or (code_changed and user_kept_old_name):
                 staff_name = emp.name
-            if not workshop:
+            if not workshop or code_changed:
                 workshop = emp.workshop or ""
+
 
         unit_price = to_price_decimal(item.unit_price)
         amount = compute_amount(item.quantity, unit_price)
-        unit = (item.unit or "").strip() or settings.OCR_DEFAULT_UNIT
+        unit = (item.unit or "").strip() or eff.ocr_default_unit
         note = item.note.strip() if item.note and item.note.strip() else None
         resolved_flags = sorted(set(item.resolved_flags))
 
@@ -555,6 +672,7 @@ def update_submission(
             db.delete(rec)
 
     db.flush()
+    submission.version += 1
     submission.updated_at = utc_now()
     db.commit()
 
@@ -600,14 +718,59 @@ def submit_submission(
             },
         )
 
+    old_status = submission.status
     now = utc_now()
     submission.status = "pending_review"
     submission.submitted_at = now
     submission.reviewer_id = None
     submission.reviewed_at = None
     submission.review_comment = None
+    submission.version += 1
     submission.updated_at = now
+    db.add(
+        SubmissionReviewEvent(
+            submission_id=submission.id,
+            action="submit",
+            from_status=old_status,
+            to_status="pending_review",
+            actor_id=current_user.id,
+            comment=None,
+        )
+    )
     db.commit()
 
     submission = _load_owned_submission(db, submission.id, current_user.id)
     return serialize_submission_detail(db, submission)
+
+
+@router.get("/submissions/{submission_id}/export")
+def export_my_submission(
+    submission_id: int,
+    request: Request,
+    fmt: Literal["xlsx", "csv"] | None = Query(default=None, alias="format"),
+    current_user: User = Depends(require_finance),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    submission = _load_owned_submission(db, submission_id, current_user.id)
+    if submission.status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅已通过审核的提交单支持导出",
+        )
+
+    eff = SettingsService.get_effective(db)
+    export_fmt = fmt or eff.export_default_format
+    build = build_csv_response if export_fmt == "csv" else build_xlsx_response
+    response = build([submission], f"{submission.submission_no}.{export_fmt}")
+    log_audit(
+        db,
+        actor_id=current_user.id,
+        action="export.submission",
+        resource_type="submission",
+        resource_id=submission.id,
+        summary=f"财务导出已通过工资单 {submission.submission_no}",
+        diff={"format": export_fmt},
+        request=request,
+    )
+    db.commit()
+    return response

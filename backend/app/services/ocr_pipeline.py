@@ -1,6 +1,8 @@
+import inspect
 import json
 import logging
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,7 @@ from sqlalchemy import delete, func, select
 from app.core import database
 from app.core.config import settings
 from app.models import (
+    OcrCall,
     Submission,
     SubmissionImage,
     WorkRecord,
@@ -18,6 +21,7 @@ from app.models import (
 from app.services.ocr import get_ocr_provider
 from app.services.ocr.preprocess import preprocess_image
 from app.services.reconcile.engine import reconcile_extracted_sheet
+from app.services.settings_service import EffectiveConfig, SettingsService
 from app.services.validation import (
     augment_master_with_sibling_sheets,
     load_hint_terms,
@@ -27,6 +31,46 @@ from app.services.validation import (
 
 logger = logging.getLogger(__name__)
 ORIENTATION_RETRY_DEGREES = {90, 180, 270}
+
+
+def _resolve_ocr_provider(config: EffectiveConfig) -> Any:
+    """Call get_ocr_provider(config=config), preserving compatibility with 0-arg test doubles."""
+    fn = get_ocr_provider
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(config=config)
+    params = sig.parameters
+    if "config" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return fn(config=config)
+    if len(params) == 0:
+        return fn()
+    return fn(config)
+
+
+def _extract_call_metrics(
+    provider: Any,
+    meta: dict[str, Any],
+) -> tuple[int | None, int | None, int]:
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    if not isinstance(usage, dict) and provider is not None:
+        raw_usage = getattr(provider, "last_usage", None)
+        if isinstance(raw_usage, dict):
+            usage = raw_usage
+    prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    retry_count = 0
+    if isinstance(meta, dict) and isinstance(meta.get("retry_count"), int):
+        retry_count = meta["retry_count"]
+    elif provider is not None and isinstance(getattr(provider, "last_retry_count", None), int):
+        retry_count = int(provider.last_retry_count)
+    return prompt_tokens, completion_tokens, retry_count
+
+
+def _sum_opt(a: int | None, b: int | None) -> int | None:
+    return None if a is None and b is None else (a or 0) + (b or 0)
 
 
 async def _extract_with_provider(
@@ -62,7 +106,9 @@ async def run_image_ocr_pipeline(image_id: int, session_factory=None) -> None:
         if submission is None:
             return
 
+        eff = SettingsService.get_effective(db)
         img.ocr_status = "processing"
+        img.config_snapshot_json = json.dumps(eff.to_snapshot_dict(), ensure_ascii=False)
         db.commit()
 
         submission_id = submission.id
@@ -102,11 +148,28 @@ async def run_image_ocr_pipeline(image_id: int, session_factory=None) -> None:
     orig_path = (upload_root / orig_rel).resolve()
     proc_path = (upload_root / proc_rel).resolve()
 
+    t0 = time.monotonic()
+    provider: Any = None
+    meta: dict[str, Any] = {}
+    accumulated = {"pt": None, "ct": None, "retry": 0, "orientation_retry": False}
+
+    async def extract_and_accumulate():
+        # A failed retry has no meta. Read only that attempt's provider counters.
+        call_meta: dict[str, Any] = {}
+        try:
+            sheet, call_meta = await _extract_with_provider(
+                provider, proc_path, original_filename, hint_terms
+            )
+            return sheet, call_meta
+        finally:
+            pt, ct, retries = _extract_call_metrics(provider, call_meta)
+            accumulated["pt"] = _sum_opt(accumulated["pt"], pt)
+            accumulated["ct"] = _sum_opt(accumulated["ct"], ct)
+            accumulated["retry"] += retries + int(accumulated["orientation_retry"])
+
     try:
-        provider = get_ocr_provider()
-        extracted, meta = await _extract_with_provider(
-            provider, proc_path, original_filename, hint_terms
-        )
+        provider = _resolve_ocr_provider(eff)
+        extracted, meta = await extract_and_accumulate()
 
         # Orientation self-healing: retry at most once when L2 detects rotated image.
         if extracted.image_orientation_deg in ORIENTATION_RETRY_DEGREES:
@@ -114,20 +177,27 @@ async def run_image_ocr_pipeline(image_id: int, session_factory=None) -> None:
             new_meta = preprocess_image(
                 orig_path,
                 proc_path,
-                max_edge=settings.OCR_IMAGE_MAX_EDGE,
+                max_edge=eff.ocr_image_max_edge,
                 extra_rotate_cw=deg,
+                low_res_short_edge=eff.low_res_short_edge,
             )
             preprocess_meta = new_meta.model_dump()
-            extracted, meta = await _extract_with_provider(
-                provider, proc_path, original_filename, hint_terms
-            )
+            accumulated["orientation_retry"] = True
+            extracted, meta = await extract_and_accumulate()
+
+        latency_ms = max(0, int((time.monotonic() - t0) * 1000))
 
         reconciled = reconcile_extracted_sheet(
             extracted,
             master_ctx,
             preprocess_meta=preprocess_meta,
-            low_conf_threshold=settings.OCR_LOW_CONFIDENCE_THRESHOLD,
-            default_unit=settings.OCR_DEFAULT_UNIT,
+            low_conf_threshold=eff.ocr_low_confidence_threshold,
+            default_unit=eff.ocr_default_unit,
+            workload_high_warning_threshold=eff.workload_high_warning_threshold,
+            max_reasonable_price=eff.max_reasonable_price,
+            price_tolerance=eff.price_tolerance,
+            qty_tolerance=eff.qty_tolerance,
+            auto_verify_green=eff.auto_verify_green,
         )
 
         # Phase 3: persist sheet header, reconciled records, and daily cells atomically.
@@ -227,10 +297,26 @@ async def run_image_ocr_pipeline(image_id: int, session_factory=None) -> None:
                         )
                     )
 
+            db.add(
+                OcrCall(
+                    image_id=image_id,
+                    provider=getattr(provider, "name", eff.ocr_provider),
+                    model=meta.get("model") or (eff.ocr_model if eff.ocr_provider == "vision_api" else None),
+                    prompt_version=meta.get("prompt_version"),
+                    latency_ms=latency_ms,
+                    status="ok",
+                    error_code=None,
+                    prompt_tokens=accumulated["pt"],
+                    completion_tokens=accumulated["ct"],
+                    retry_count=accumulated["retry"],
+                )
+            )
+
             if submission is not None:
                 submission.updated_at = utc_now()
             db.commit()
     except Exception as exc:
+        latency_ms = max(0, int((time.monotonic() - t0) * 1000))
         logger.exception("OCR pipeline failed for image_id=%s", image_id)
         with factory() as err_db:
             err_db.rollback()
@@ -252,6 +338,20 @@ async def run_image_ocr_pipeline(image_id: int, session_factory=None) -> None:
                     }
                 ],
                 ensure_ascii=False,
+            )
+            err_db.add(
+                OcrCall(
+                    image_id=image_id,
+                    provider=getattr(provider, "name", eff.ocr_provider),
+                    model=meta.get("model") or (eff.ocr_model if eff.ocr_provider == "vision_api" else None),
+                    prompt_version=meta.get("prompt_version"),
+                    latency_ms=latency_ms,
+                    status="failed",
+                    error_code=type(exc).__name__[:64],
+                    prompt_tokens=accumulated["pt"],
+                    completion_tokens=accumulated["ct"],
+                    retry_count=accumulated["retry"],
+                )
             )
             submission = err_db.get(Submission, img.submission_id)
             if submission is not None:

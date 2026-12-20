@@ -1,10 +1,15 @@
+import logging
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import hash_password
 from app.models import Employee, PieceRate, SpecVocabulary, User
+from app.services.employee_import import load_employees_from_file
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_USERS = [
     ("admin", "admin123", "系统管理员", "admin"),
@@ -61,6 +66,10 @@ DEFAULT_VOCABULARIES = [
 
 
 def seed_default_users(db: Session) -> None:
+    has_any_user = db.scalar(select(User.id).limit(1)) is not None
+    if has_any_user and not settings.SEED_DEMO:
+        return
+
     created = False
     for username, password, display_name, role in DEFAULT_USERS:
         existing = db.scalar(select(User).where(User.username == username))
@@ -79,14 +88,32 @@ def seed_default_users(db: Session) -> None:
         db.commit()
 
 
+def _load_seed_employees() -> list[tuple[str, str, str]]:
+    db_path = settings.resolved_employee_db_path
+    if db_path.is_file():
+        try:
+            parsed = load_employees_from_file(db_path)
+            if parsed:
+                return [(row.emp_code, row.name, row.workshop) for row in parsed]
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("Failed to load employee DB from %s, falling back to defaults: %s", db_path, exc)
+
+    return list(DEFAULT_EMPLOYEES)
+
+
 def seed_default_master_data(db: Session) -> None:
     changed = False
 
-    for emp_code, name, workshop in DEFAULT_EMPLOYEES:
+    for emp_code, name, workshop in _load_seed_employees():
         existing = db.scalar(select(Employee).where(Employee.emp_code == emp_code))
         if existing is None:
             db.add(Employee(emp_code=emp_code, name=name, workshop=workshop, is_active=True))
             changed = True
+        elif existing.name == f"员工{emp_code}" and (existing.name != name or existing.workshop != workshop):
+            existing.name = name
+            existing.workshop = workshop
+            changed = True
+
 
     for product_key, process_type, unit_price, workshop, remark in DEFAULT_PIECE_RATES:
         existing = db.scalar(

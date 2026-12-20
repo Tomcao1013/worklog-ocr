@@ -44,27 +44,20 @@ def test_three_tier_models_and_seed_idempotent(tmp_path):
         rates = db.scalars(select(PieceRate)).all()
         vocabs = db.scalars(select(SpecVocabulary)).all()
 
-        expected_emp_codes = {
-            "400",
-            "401",
-            "503",
-            "504",
-            "505",
-            "506",
-            "514",
-            "516",
-            "524",
-            "526",
-            "542",
-            "545",
-        }
-        emp_codes = {e.emp_code for e in emps}
-        assert emp_codes == expected_emp_codes
-        assert all(e.workshop == "毛条车间" for e in emps)
-        assert "71" not in emp_codes  # Sample 3 unknown emp codes intentionally absent
-        assert "155" not in emp_codes
-
-        assert len(emps) == 12
+        emp_by_code = {e.emp_code: e for e in emps}
+        assert len(emps) == 73
+        # Spot-check real roster entries including 1-digit codes and whitespace-normalized names/workshops
+        assert emp_by_code["6"].name == "曹亦民"
+        assert emp_by_code["6"].workshop == "生产部"
+        assert emp_by_code["7"].name == "曹静"
+        assert emp_by_code["71"].name == "王贺芳"
+        assert emp_by_code["71"].workshop == "工艺品车间"
+        assert emp_by_code["400"].name == "王水芬"
+        assert emp_by_code["400"].workshop == "拣毛车间"
+        assert emp_by_code["504"].name == "方琴"
+        assert emp_by_code["504"].workshop == "毛条车间"
+        assert emp_by_code["506"].name == "马玲"
+        assert "155" not in emp_by_code  # Not present in employee-db.xls
         assert len(rates) == 7
         rate_map = {(r.product_key, r.process_type, r.workshop): r.unit_price for r in rates}
         assert rate_map[("撕片", "main", "")] == Decimal("2.3000")

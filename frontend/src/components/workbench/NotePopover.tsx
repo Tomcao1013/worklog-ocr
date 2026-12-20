@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { MessageSquare } from 'lucide-react'
+import { EMPTY } from '../../utils/format'
 import { Button } from '../ui/Button'
 
 interface NotePopoverProps {
@@ -10,6 +11,7 @@ interface NotePopoverProps {
 
 export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
   const [open, setOpen] = useState(false)
+  const [openBelow, setOpenBelow] = useState(false)
   const [draft, setDraft] = useState(value || '')
   const wrapperRef = useRef<HTMLDivElement>(null)
   const hasNote = Boolean(value && value.trim().length > 0)
@@ -26,7 +28,11 @@ export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
       }
     }
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key !== 'Escape' || e.isComposing) return
+      if (wrapperRef.current?.contains(e.target as Node)) {
+        wrapperRef.current.querySelector('button')?.focus()
+      }
+      setOpen(false)
     }
     document.addEventListener('mousedown', handleClickOutside)
     document.addEventListener('keydown', handleKey)
@@ -48,10 +54,15 @@ export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
         type="button"
         onClick={(e) => {
           e.stopPropagation()
+          const viewport = e.currentTarget.closest('table')?.parentElement?.getBoundingClientRect()
+          if (viewport) {
+            setOpenBelow(e.currentTarget.getBoundingClientRect().top < viewport.top + viewport.height / 2)
+          }
           setOpen((v) => !v)
         }}
-        title={hasNote ? `备注：${value}` : editable ? '添加单行备注' : '无备注'}
-        className={`relative rounded p-1 transition-colors cursor-pointer ${
+        aria-expanded={open}
+        title={hasNote ? (editable ? '编辑备注' : '查看备注') : editable ? '添加备注' : '无备注'}
+        className={`relative rounded-md p-1 transition-colors cursor-pointer ${
           hasNote
             ? 'text-blue-600 hover:bg-blue-50'
             : editable
@@ -69,7 +80,9 @@ export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
       {open && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute right-0 bottom-full z-30 mb-1.5 w-64 rounded-lg border border-slate-200 bg-white p-3 shadow-lg"
+          className={`absolute right-0 z-30 w-64 rounded-lg border border-slate-200 bg-white p-3 text-left shadow-sm ${
+            openBelow ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
+          }`}
         >
           <p className="mb-1.5 text-xs font-medium text-slate-700">单行备注</p>
           {editable ? (
@@ -78,7 +91,7 @@ export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
                 rows={3}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder="输入该条工作量的补充说明..."
+                placeholder="输入备注"
                 autoFocus
                 className="w-full resize-none rounded-md border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
               />
@@ -92,7 +105,9 @@ export function NotePopover({ value, editable, onChange }: NotePopoverProps) {
               </div>
             </>
           ) : (
-            <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-600">{value || '无'}</p>
+            <p className={`whitespace-pre-wrap text-xs leading-relaxed ${hasNote ? 'text-slate-600' : 'text-slate-300'}`}>
+              {value || EMPTY}
+            </p>
           )}
         </div>
       )}

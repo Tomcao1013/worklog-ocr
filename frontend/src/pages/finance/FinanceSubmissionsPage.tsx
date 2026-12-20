@@ -1,15 +1,28 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { ChevronLeft, ChevronRight, FileText, Loader2, Plus } from 'lucide-react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Search,
+} from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { financeApi } from '../../api/endpoints'
-import type { StatusCounts, SubmissionListItem, SubmissionStatus } from '../../api/types'
+import type {
+  FinanceSubmissionListItem,
+  StatusCounts,
+  SubmissionStatus,
+} from '../../api/types'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { EmptyState } from '../../components/ui/EmptyState'
 import { useToast } from '../../components/ui/Toast'
+import { TriageSummaryText } from '../../components/ui/TriageSummaryText'
 import { useAuth } from '../../stores/auth'
-import { formatDateTime, STATUS_META } from '../../utils/format'
+import { EMPTY, formatDateTime, formatMoney, formatNumber, formatWorkDate, STATUS_META } from '../../utils/format'
 
 type TabValue = '' | SubmissionStatus
 
@@ -30,13 +43,23 @@ export function FinanceSubmissionsPage() {
   const { refreshBadgeCount } = useAuth()
 
   const initialStatus = (searchParams.get('status') || '') as TabValue
+  const initialKeyword = searchParams.get('keyword') || ''
+  const initialDateFrom = searchParams.get('date_from') || ''
+  const initialDateTo = searchParams.get('date_to') || ''
+  const initialPage = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1)
+
   const [status, setStatus] = useState<TabValue>(
     TABS.some((t) => t.value === initialStatus) ? initialStatus : '',
   )
-  const [page, setPage] = useState(1)
+  const [keywordInput, setKeywordInput] = useState(initialKeyword)
+  const [keyword, setKeyword] = useState(initialKeyword)
+  const [dateFrom, setDateFrom] = useState(initialDateFrom)
+  const [dateTo, setDateTo] = useState(initialDateTo)
+  const [page, setPage] = useState(initialPage)
   const [loading, setLoading] = useState(true)
-  const [items, setItems] = useState<SubmissionListItem[]>([])
+  const [items, setItems] = useState<FinanceSubmissionListItem[]>([])
   const [total, setTotal] = useState(0)
+  const [exportingId, setExportingId] = useState<number | null>(null)
   const [counts, setCounts] = useState<StatusCounts>({
     all: 0,
     draft: 0,
@@ -45,32 +68,120 @@ export function FinanceSubmissionsPage() {
     rejected: 0,
   })
 
-  const fetchList = useCallback(async () => {
-    setLoading(true)
-    try {
-      const res = await financeApi.listSubmissions({ status, page, page_size: PAGE_SIZE })
-      setItems(res.items)
-      setTotal(res.total)
-      setCounts(res.status_counts)
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '加载提交记录失败', 'error')
-    } finally {
-      setLoading(false)
+  const isFirstKeywordRender = useRef(true)
+  const reqSeq = useRef(0)
+
+  useEffect(() => {
+    if (isFirstKeywordRender.current) {
+      isFirstKeywordRender.current = false
+      return
     }
-  }, [status, page, showToast])
+    const timer = window.setTimeout(() => {
+      const trimmed = keywordInput.trim()
+      setKeyword(trimmed)
+      setPage(1)
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [keywordInput])
+
+  useEffect(() => {
+    const next = new URLSearchParams()
+    if (status) next.set('status', status)
+    if (keyword) next.set('keyword', keyword)
+    if (dateFrom) next.set('date_from', dateFrom)
+    if (dateTo) next.set('date_to', dateTo)
+    if (page > 1) next.set('page', String(page))
+    setSearchParams(next, { replace: true })
+  }, [status, keyword, dateFrom, dateTo, page, setSearchParams])
+
+  const fetchList = useCallback(
+    async (silent = false) => {
+      const seq = ++reqSeq.current
+      if (!silent) setLoading(true)
+      try {
+        const res = await financeApi.listSubmissions({
+          status,
+          keyword: keyword || undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+          page,
+          page_size: PAGE_SIZE,
+        })
+        if (seq !== reqSeq.current) return
+        setItems(res.items)
+        setTotal(res.total)
+        setCounts(res.status_counts)
+      } catch (err) {
+        if (seq !== reqSeq.current) return
+        if (!silent) {
+          showToast(err instanceof ApiError ? err.message : '加载提交记录失败', 'error')
+        }
+      } finally {
+        if (seq === reqSeq.current) setLoading(false)
+      }
+    },
+    [status, keyword, dateFrom, dateTo, page, showToast],
+  )
 
   useEffect(() => {
     void fetchList()
     void refreshBadgeCount()
+    return () => { reqSeq.current++ }
   }, [fetchList, refreshBadgeCount])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (!document.hidden) {
+        void fetchList(true)
+        void refreshBadgeCount()
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [fetchList, refreshBadgeCount])
+
+  const shouldPoll = items.some(
+    (item) => item.status === 'pending_review' || item.ocr_processing_count > 0,
+  )
+
+  useEffect(() => {
+    if (!shouldPoll) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void fetchList(true)
+        void refreshBadgeCount()
+      }
+    }, 15_000)
+    return () => window.clearInterval(timer)
+  }, [shouldPoll, fetchList, refreshBadgeCount])
 
   const handleTabChange = (next: TabValue) => {
     setStatus(next)
     setPage(1)
-    if (next) setSearchParams({ status: next }, { replace: true })
-    else setSearchParams({}, { replace: true })
   }
 
+  const handleResetFilters = () => {
+    setKeywordInput('')
+    setKeyword('')
+    setDateFrom('')
+    setDateTo('')
+    setPage(1)
+  }
+
+  const handleExport = async (item: FinanceSubmissionListItem) => {
+    const seq = reqSeq.current
+    setExportingId(item.id)
+    try {
+      await financeApi.exportSubmission(item.id, 'xlsx', item.submission_no)
+      if (seq === reqSeq.current) void fetchList(true)
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : '导出失败，请稍后重试', 'error')
+    } finally {
+      setExportingId((prev) => (prev === item.id ? null : prev))
+    }
+  }
+
+  const hasFilters = Boolean(keywordInput || dateFrom || dateTo)
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   return (
@@ -100,10 +211,10 @@ export function FinanceSubmissionsPage() {
               <span>{tab.label}</span>
               {tab.value === 'rejected' && count > 0 ? (
                 <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-rose-600 px-1 text-[11px] font-semibold text-white tabular-nums">
-                  {count}
+                  {formatNumber(count)}
                 </span>
               ) : (
-                <span className="text-xs text-slate-400 tabular-nums">{count}</span>
+                <span className="text-xs text-slate-400 tabular-nums">{formatNumber(count)}</span>
               )}
               {active && <span className="absolute right-0 bottom-0 left-0 h-0.5 bg-blue-600" />}
             </button>
@@ -111,18 +222,63 @@ export function FinanceSubmissionsPage() {
         })}
       </div>
 
+      {/* Search & date range filter bar */}
+      <div className="mb-4 flex flex-wrap items-center gap-2.5">
+        <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={keywordInput}
+            onChange={(e) => setKeywordInput(e.target.value)}
+            placeholder="搜索单号 / 备注"
+            aria-label="搜索单号或备注"
+            className="h-9 w-full rounded-md border border-slate-200 bg-white pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+          />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => {
+              setDateFrom(e.target.value)
+              setPage(1)
+            }}
+            aria-label="开始日期"
+            className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-sm text-slate-700 tabular-nums focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+          />
+          <span className="text-xs text-slate-400">至</span>
+          <input
+            type="date"
+            value={dateTo}
+            onChange={(e) => {
+              setDateTo(e.target.value)
+              setPage(1)
+            }}
+            aria-label="结束日期"
+            className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-sm text-slate-700 tabular-nums focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+          />
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!hasFilters}
+          onClick={handleResetFilters}
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          重置
+        </Button>
+      </div>
+
       {/* Table card */}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500">
             <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-            <span>加载中...</span>
+            <span>加载中…</span>
           </div>
         ) : items.length === 0 ? (
           <EmptyState
-            icon={<FileText className="h-6 w-6" />}
-            title="暂无提交记录"
-            description="点击右上角「新建上传」，上传工作量单据图片即可开始核对。"
+            title="还没有提交"
             action={
               <Button size="sm" onClick={() => navigate('/finance/workbench')}>
                 <Plus className="h-4 w-4" />
@@ -133,7 +289,7 @@ export function FinanceSubmissionsPage() {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+              <table className="w-full min-w-[820px] border-collapse text-left text-sm whitespace-nowrap">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <tr>
                     <th className="px-4 py-3">提交单号</th>
@@ -152,7 +308,7 @@ export function FinanceSubmissionsPage() {
                     const isRejected = item.status === 'rejected'
                     return (
                       <tr key={item.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-3 font-medium tabular-nums">
+                        <td className="px-4 py-3 font-mono tabular-nums font-medium">
                           <Link
                             to={`/finance/workbench/${item.id}`}
                             className="text-blue-600 hover:underline"
@@ -160,45 +316,36 @@ export function FinanceSubmissionsPage() {
                             {item.submission_no}
                           </Link>
                         </td>
-                        <td className="px-4 py-3 text-slate-700 tabular-nums">{item.work_date}</td>
+                        <td className="px-4 py-3 text-slate-700 tabular-nums">{formatWorkDate(item.work_date)}</td>
                         <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
                           <div>
-                            {item.image_count} 图
-                            {item.sheet_count > 0 && ` (${item.sheet_count} 单)`} · {item.record_count} 条
+                            {formatNumber(item.image_count)} 图
+                            {item.sheet_count > 0 && ` (${formatNumber(item.sheet_count)} 单)`} · {formatNumber(item.record_count)} 条
                           </div>
-                          {((item.triage_summary?.green ?? 0) > 0 ||
-                            (item.triage_summary?.yellow ?? 0) > 0 ||
-                            (item.triage_summary?.red ?? 0) > 0) && (
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
-                              {(item.triage_summary?.green ?? 0) > 0 && (
-                                <span className="inline-flex items-center gap-1 text-emerald-700">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                                  {item.triage_summary.green}
-                                </span>
-                              )}
-                              {(item.triage_summary?.yellow ?? 0) > 0 && (
-                                <span className="inline-flex items-center gap-1 text-amber-700">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                                  {item.triage_summary.yellow}
-                                </span>
-                              )}
-                              {(item.triage_summary?.red ?? 0) > 0 && (
-                                <span className="inline-flex items-center gap-1 text-rose-700">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-                                  {item.triage_summary.red}
-                                </span>
-                              )}
-                            </div>
-                          )}
+                          <TriageSummaryText summary={item.triage_summary} />
                         </td>
                         <td className="px-4 py-3 text-right font-semibold text-slate-900 tabular-nums">
-                          ¥{Number(item.total_amount || 0).toFixed(2)}
+                          {formatMoney(item.total_amount)}
                         </td>
                         <td className="px-4 py-3">
-                          <Badge tone={meta.tone}>{meta.label}</Badge>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone={meta.tone}>{meta.label}</Badge>
+                            {item.ocr_failed_count > 0 && (
+                              <Badge tone="rose" size="xs">
+                                识别失败 {formatNumber(item.ocr_failed_count)}
+                              </Badge>
+                            )}
+                            {item.ocr_processing_count > 0 && (
+                              <Badge tone="blue" size="xs">
+                                识别中 {formatNumber(item.ocr_processing_count)}
+                              </Badge>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-500 tabular-nums">
-                          {item.status === 'draft' ? '—' : formatDateTime(item.submitted_at)}
+                          {item.status === 'draft' || !item.submitted_at
+                            ? <span className="text-slate-300">{EMPTY}</span>
+                            : formatDateTime(item.submitted_at)}
                         </td>
                         <td className="max-w-xs px-4 py-3">
                           {isRejected && item.review_comment ? (
@@ -210,30 +357,34 @@ export function FinanceSubmissionsPage() {
                               {item.remark}
                             </p>
                           ) : (
-                            <span className="text-xs text-slate-300">—</span>
+                            <span className="text-xs text-slate-300">{EMPTY}</span>
                           )}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          {item.status === 'draft' && (
-                            <Link to={`/finance/workbench/${item.id}`}>
-                              <Button size="xs" variant="outline">
-                                继续编辑
+                          <div className="flex items-center justify-end gap-1.5">
+                            {item.status === 'approved' && (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                loading={exportingId === item.id}
+                                onClick={() => void handleExport(item)}
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                导出
                               </Button>
-                            </Link>
-                          )}
-                          {isRejected && (
-                            <Link to={`/finance/workbench/${item.id}`}>
-                              <Button size="xs" variant="danger">
-                                修改重提
-                              </Button>
-                            </Link>
-                          )}
-                          {(item.status === 'pending_review' || item.status === 'approved') && (
-                            <Link to={`/finance/workbench/${item.id}`}>
-                              <Button size="xs" variant="ghost">
-                                查看
-                              </Button>
-                            </Link>
+                            )}
+                            <Button
+                              size="xs"
+                              variant={isRejected ? 'danger' : item.status === 'draft' ? 'outline' : 'ghost'}
+                              onClick={() => navigate(`/finance/workbench/${item.id}`)}
+                            >
+                              {isRejected ? '修改重提' : item.status === 'draft' ? '继续编辑' : '查看'}
+                            </Button>
+                          </div>
+                          {item.status === 'approved' && item.exported_at && (
+                            <div className="mt-1 text-xs text-slate-400 tabular-nums">
+                              已导出 {formatDateTime(item.exported_at)}
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -245,7 +396,7 @@ export function FinanceSubmissionsPage() {
 
             {totalPages > 1 && (
               <div className="flex items-center justify-between border-t border-slate-100 px-4 py-3 text-xs text-slate-500">
-                <span className="tabular-nums">共 {total} 条记录</span>
+                <span className="tabular-nums">共 {formatNumber(total)} 条记录</span>
                 <div className="flex items-center gap-1.5">
                   <Button
                     size="xs"
@@ -257,7 +408,7 @@ export function FinanceSubmissionsPage() {
                     上一页
                   </Button>
                   <span className="px-2 tabular-nums">
-                    {page} / {totalPages}
+                    {formatNumber(page)} / {formatNumber(totalPages)}
                   </span>
                   <Button
                     size="xs"
