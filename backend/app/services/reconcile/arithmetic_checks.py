@@ -86,15 +86,17 @@ def resolve_authoritative_quantity(
         return qty, "row_total", flags
 
     if valid_count > 0 and daily_sum > 0:
-        flags.append(
-            FlagItem(
-                code="MISSING_ROW_TOTAL",
-                severity="warning",
-                field="quantity",
-                message=f"合计列缺失，已用日格求和（{daily_sum:g}）兜底",
-                meta={"daily_sum": daily_sum},
+        # A single daily cell is the row total by definition; only multi-day rows need one.
+        if valid_count > 1:
+            flags.append(
+                FlagItem(
+                    code="MISSING_ROW_TOTAL",
+                    severity="warning",
+                    field="quantity",
+                    message=f"合计列缺失，已用日格求和（{daily_sum:g}）兜底",
+                    meta={"daily_sum": daily_sum},
+                )
             )
-        )
         return daily_sum, "daily_sum_fallback", flags
 
     flags.append(
@@ -164,6 +166,15 @@ def _sum_quantities(records: Sequence[ReconciledRecord]) -> float | None:
     return float(sum(vals, Decimal(0)))
 
 
+def _is_single_day(records: Sequence[ReconciledRecord]) -> bool:
+    """True when no upper row has more than one valid daily cell (single-day photo)."""
+    return all(
+        sum_valid_daily_cells(r.daily_cells)[1] <= 1
+        for r in records
+        if r.section == "upper_main"
+    )
+
+
 def check_sheet_arithmetic(
     records: Sequence[ReconciledRecord],
     upper_grand_total: float | None,
@@ -201,7 +212,7 @@ def check_sheet_arithmetic(
                     },
                 )
             )
-    elif upper_grand_total is None:
+    elif upper_grand_total is None and not _is_single_day(records):
         flags.append(
             FlagItem(
                 code="GRAND_TOTAL_MISSING",

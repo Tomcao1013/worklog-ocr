@@ -19,6 +19,7 @@ from app.services.reconcile import (
     MasterEmployee,
     MasterPieceRate,
     reconcile_extracted_sheet,
+    resolve_authoritative_quantity,
     revalidate_sheet_state,
 )
 
@@ -393,14 +394,14 @@ def test_sample_0017305_in_grid_red_price_and_fallback_sum():
     assert result.normalized_product == "55-60支 8-15cm 鸵鸟毛贴边胶带"
     assert result.main_unit_price == Decimal("2.50")
     assert "SUSPICIOUS_PRICE" not in _flag_codes(result.sheet_flags)
-    assert "GRAND_TOTAL_MISSING" in _flag_codes(result.sheet_flags)
+    assert "GRAND_TOTAL_MISSING" not in _flag_codes(result.sheet_flags)  # single-day photo
 
     assert len(result.records) == 12
     assert sum(r.quantity for r in result.records) == 667
     for rec in result.records:
         assert rec.quantity_source == "daily_sum_fallback"
         codes = _flag_codes(rec.flags)
-        assert "MISSING_ROW_TOTAL" in codes
+        assert "MISSING_ROW_TOTAL" not in codes  # single-day rows need no row total
         unknown_flags = [f for f in rec.flags if f.code == "UNKNOWN_EMP_ID"]
         assert len(unknown_flags) == 1
         assert unknown_flags[0].severity == "warning"
@@ -414,6 +415,59 @@ def test_sample_0017305_in_grid_red_price_and_fallback_sum():
 
     assert result.triage_status == "yellow"
     assert result.auto_verify_eligible is False
+
+
+def test_missing_row_total_only_flagged_for_multi_day_rows():
+    one_day = [DailyCellExtraction(col_index=1, raw_text="50", value=50)]
+    two_days = one_day + [DailyCellExtraction(col_index=2, raw_text="30", value=30)]
+
+    qty, source, flags = resolve_authoritative_quantity(None, one_day)
+    assert (qty, source) == (50, "daily_sum_fallback")
+    assert "MISSING_ROW_TOTAL" not in _flag_codes(flags)
+
+    qty, source, flags = resolve_authoritative_quantity(None, two_days)
+    assert (qty, source) == (80, "daily_sum_fallback")
+    assert "MISSING_ROW_TOTAL" in _flag_codes(flags)
+
+    def record(row_index: int, cells: list[float]) -> EditableRecordInput:
+        return EditableRecordInput(
+            row_index=row_index,
+            section="upper_main",
+            staff_code="506",
+            staff_name="员工506",
+            workshop="毛条车间",
+            process_type="main",
+            quantity=sum(cells),
+            quantity_source="daily_sum_fallback",
+            unit_price=Decimal("2.30"),
+            daily_cells=[
+                EditableDailyCellInput(col_index=i, value=v) for i, v in enumerate(cells, start=1)
+            ],
+        )
+
+    val = revalidate_sheet_state(
+        EditableSheetInput(
+            sheet_no="0019002",
+            normalized_product="撕片",
+            main_unit_price=Decimal("2.30"),
+            records=[record(0, [50]), record(1, [50, 30])],
+        ),
+        _sample_master(),
+    )
+    assert "MISSING_ROW_TOTAL" not in _flag_codes(val.records[0].flags)
+    assert "MISSING_ROW_TOTAL" in _flag_codes(val.records[1].flags)
+    assert "GRAND_TOTAL_MISSING" in _flag_codes(val.sheet_flags)
+
+    single_day = revalidate_sheet_state(
+        EditableSheetInput(
+            sheet_no="0019003",
+            normalized_product="撕片",
+            main_unit_price=Decimal("2.30"),
+            records=[record(0, [50]), record(1, [30])],
+        ),
+        _sample_master(),
+    )
+    assert "GRAND_TOTAL_MISSING" not in _flag_codes(single_day.sheet_flags)
 
 
 def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():

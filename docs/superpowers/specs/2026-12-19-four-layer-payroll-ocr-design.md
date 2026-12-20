@@ -207,7 +207,7 @@ L3 接收「单据头 + 行列表 + 日格列表 + 主数据快照 + 跨单查�
    - **日格清洗**：所有 `is_red_ink == True` 的日格从产量求和剔除（图 3 的 `2.50` 不会进入产量）；空白/`—` 记为 0。
    - **权威数量**：
      - 有 `row_total.value` → `quantity = row_total.value`，`quantity_source = "row_total"`；
-     - 无 `row_total.value` 但有效日格求和 `> 0` → `quantity = sum(valid_daily)`，`quantity_source = "daily_sum_fallback"`，打黄灯 `MISSING_ROW_TOTAL`；
+     - 无 `row_total.value` 但有效日格求和 `> 0` → `quantity = sum(valid_daily)`，`quantity_source = "daily_sum_fallback"`；有效日格 ≥ 2 时打黄灯 `MISSING_ROW_TOTAL`，仅 1 个有效日格（单日）时日格即合计，不打旗标；
      - 两者均缺 → 红灯 `MISSING_QUANTITY`。
    - **金额计算**：严格使用 Python `Decimal` 计算 `amount = (Decimal(str(quantity)) * Decimal(str(unit_price))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`（任一缺失则 `amount = None`）。
    - **三道算术交叉校验**：
@@ -239,10 +239,10 @@ L3 接收「单据头 + 行列表 + 日格列表 + 主数据快照 + 跨单查�
 | 🟡 `warning` | record | `PARSE_ERROR` | 字段文本无法自动转数值 | 手工修正数值 |
 | 🟡 `warning` | record | `UNKNOWN_EMP_ID` | 工号不在花名册中 | 填姓名/补花名册或确认暂录 |
 | 🟡 `warning` | record | `PRICE_INFERRED_BY_PROCESS` | 底部单价为推断匹配 | 核对红字单价并确认 |
-| 🟡 `warning` | record | `MISSING_ROW_TOTAL` | 合计列缺失，已用日格求和兜底 | 核对日格并确认数量 |
+| 🟡 `warning` | record | `MISSING_ROW_TOTAL` | 多日行合计列缺失，已用日格求和兜底（单日行不提示） | 核对日格并确认数量 |
 | 🟡 `warning` | record | `ROW_SUM_MISMATCH` | 行内日格求和 ≠ 行合计 | 展开日格核对，改数或确认以合计为准 |
 | 🟡 `warning` | record | `DUPLICATE_ENTRY` | 同单号+工号+工序+单价重复 | 删除重复行或确认 |
-| ℹ️ `info` | sheet | `DATE_SEQ_ANOMALY` / `GRAND_TOTAL_MISSING` | 日期序列跳变（附建议值）/ 无底部总计 | 仅展示参考，不触发黄灯 |
+| ℹ️ `info` | sheet | `DATE_SEQ_ANOMALY` / `GRAND_TOTAL_MISSING` | 日期序列跳变（附建议值）/ 无底部总计（单日照片不提示） | 仅展示参考，不触发黄灯 |
 | ℹ️ `info` | record | `PRICE_CONFLICT` | 单价与工价库不同（附 `suggested_value`） | 行内灰色标签，可一键改用工价库单价 |
 | ℹ️ `info` | record | `RATE_NOT_IN_MASTER` | 工价库未收录该品名/工序 | 在复核区顶部汇总提示，不计入待确认 |
 
@@ -375,7 +375,7 @@ L3 接收「单据头 + 行列表 + 日格列表 + 主数据快照 + 跨单查�
 3. **L3 单测（纯函数，覆盖 3 张样张全场景）**：
    - 场景 1（`0018537`）：上表分块、`2^30 -> 2.30`、红括号 `0.57` 跨三行、`0.07` 称毛、504 称行日格与合计不等标黄、末列 `3日` 序列提示 `23日`；
    - 场景 2（`0018730`）：涂改 `84->94` 标黄、车毛 `1048` vs 称毛 `1047` 触发 `CROSS_PROCESS_DIFF`；
-   - 场景 3（`0017305`）：格内红字 `2.50` 从日产量剔除并仲裁为主单价、合计全空自动日格求和 `667` + `MISSING_ROW_TOTAL`、未知工号 `71..155` 触发 `UNKNOWN_EMP_ID` 但允许录入、`8-15cm` 归入规格不当单价；
+   - 场景 3（`0017305`）：格内红字 `2.50` 从日产量剔除并仲裁为主单价、合计全空自动日格求和 `667`（单日行不打 `MISSING_ROW_TOTAL`）、未知工号 `71..155` 触发 `UNKNOWN_EMP_ID` 但允许录入、`8-15cm` 归入规格不当单价；
    - 通用场景：跨批次 `DUPLICATE_SHEET_NO` / `DUPLICATE_ENTRY`、价格冲突 `PRICE_CONFLICT`、全绿灯自动置 `is_verified=True`、Decimal 金额精度。
 4. **导出与 API 集成测试**：上传 → 后台 OCR → 重跑 → 编辑与消黄 → 提交通道门禁 → 管理员复验 → 3 页签 `.xlsx` 内容与汇总公式数值校验 → 主数据 CRUD 与 CSV/XLSX 导入。
 5. **前端验证**：`npm run build`（含 TypeScript 严格类型检查）+ 关键工作台流程端到端冒烟验证。

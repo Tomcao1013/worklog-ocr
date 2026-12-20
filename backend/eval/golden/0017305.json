@@ -16,6 +16,6 @@
     {"staff_code": "154", "process_type": "main", "quantity": 56, "unit_price": 2.5},
     {"staff_code": "155", "process_type": "main", "quantity": 56, "unit_price": 2.5}
   ],
-  "expected_sheet_flags": ["GRAND_TOTAL_MISSING"],
-  "expected_record_flags": ["MISSING_ROW_TOTAL", "UNKNOWN_EMP_ID"]
+  "expected_sheet_flags": [],
+  "expected_record_flags": ["UNKNOWN_EMP_ID"]
 }

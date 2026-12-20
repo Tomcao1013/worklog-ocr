@@ -546,7 +546,9 @@ def revalidate_sheet_state(
         unit_price = to_price_decimal(rec.unit_price)
         flags.extend(validate_quantity_and_price(rec.quantity, unit_price, check_quantity=True))
 
-        if rec.quantity_source == "daily_sum_fallback":
+        daily_sum, valid_count = sum_valid_daily_cells(daily_cells)
+        # A single daily cell is the row total by definition; only multi-day rows need one.
+        if rec.quantity_source == "daily_sum_fallback" and valid_count > 1:
             flags.append(
                 FlagItem(
                     code="MISSING_ROW_TOTAL",
@@ -556,22 +558,24 @@ def revalidate_sheet_state(
                 )
             )
 
-        if rec.quantity is not None and daily_cells:
-            daily_sum, valid_count = sum_valid_daily_cells(daily_cells)
-            if valid_count > 0 and abs(daily_sum - rec.quantity) > qty_tolerance:
-                flags.append(
-                    FlagItem(
-                        code="ROW_SUM_MISMATCH",
-                        severity="warning",
-                        field="quantity",
-                        message=f"日格求和（{daily_sum:g}）与行合计（{rec.quantity:g}）不一致，差值 {daily_sum - rec.quantity:g}",
-                        meta={
-                            "daily_sum": daily_sum,
-                            "row_total": rec.quantity,
-                            "diff": round(daily_sum - rec.quantity, 4),
-                        },
-                    )
+        if (
+            rec.quantity is not None
+            and valid_count > 0
+            and abs(daily_sum - rec.quantity) > qty_tolerance
+        ):
+            flags.append(
+                FlagItem(
+                    code="ROW_SUM_MISMATCH",
+                    severity="warning",
+                    field="quantity",
+                    message=f"日格求和（{daily_sum:g}）与行合计（{rec.quantity:g}）不一致，差值 {daily_sum - rec.quantity:g}",
+                    meta={
+                        "daily_sum": daily_sum,
+                        "row_total": rec.quantity,
+                        "diff": round(daily_sum - rec.quantity, 4),
+                    },
                 )
+            )
 
         flags.extend(
             check_price_against_master(
