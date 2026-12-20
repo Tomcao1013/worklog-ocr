@@ -1,14 +1,14 @@
 # 工单核对使用教程
 
-下文介绍本地启动、管理员配置、财务核对与工资表导出。
+公司 Windows 电脑首次安装或升级，请直接看[第五节](#五公司-windows-电脑局域网部署与发版指南)。财务同事只需打开管理员提供的网址，按第二节操作。
 
 ---
 
-## 一、环境准备与配置
+## 一、Mac 本地开发环境准备与配置
 
 ### 1. 填写 OCR API Key（根目录 `.env`）
 
-项目根目录已生成 `.env`（已加入 `.gitignore`，不会提交到 Git），默认已配好 DeepSeek V4.1 Flash 参数，你只需打开 `.env` 填入 `OCR_API_KEY`：
+本地开发时，若项目根目录还没有 `.env`，先复制 `.env.example` 为 `.env`。使用 DeepSeek V4.1 Flash 时可参照下方填写。
 
 ```dotenv
 OCR_PROVIDER=vision_api
@@ -32,7 +32,7 @@ OCR_DEFAULT_UNIT=条
 
 也可以在项目根目录运行 `./worklog.sh` 打开、`./worklog.sh stop` 关闭。遇到问题时用 `./worklog.sh status` 检查状态，`./worklog.sh logs` 查看脚本启动的服务日志。脚本也能识别并关闭按原教程在这个项目中启动的前后端。
 
-首次启动后端会自动在 `storage/data/worklog.db` 建库，并初始化默认演示账号与示例主数据：
+开发模式首次启动后端会在 `storage/data/worklog.db` 建库并初始化示例主数据。下表中的演示账号不适用于 Windows 生产部署。
 
 | 角色 | 账号 | 密码 | 说明 |
 | --- | --- | --- | --- |
@@ -109,6 +109,91 @@ OCR_DEFAULT_UNIT=条
 
 ## 四、常见问题
 
-- **修改 `.env` 后不生效？** 双击关闭后再打开，或在项目根目录运行 `./worklog.sh restart` 重新加载环境变量。
+- **修改 `.env` 后不生效？** 双击关闭后再打开。Mac 也可在项目根目录运行 `./worklog.sh restart`。Windows 请确认修改的是外层 `WorklogServer\.env`。
 - **单据拍歪或倒置了怎么办？** L1 会先按 EXIF 自动转正；若仍存在 90°/180° 倒置，流水线会自动根据模型返回的朝向信息旋转并最多重试 1 次。
 - **姓名列空着会报错吗？** 不会。系统以工号为主键，花名册匹配不到仅标黄 `UNKNOWN_EMP_ID`，允许财务先录入再由管理员补录花名册。
+
+---
+
+## 五、公司 Windows 电脑局域网部署与发版指南
+
+选择一台稳定开机的 Windows 10/11 电脑。服务使用明文 HTTP，只限可信公司内网，避免开放到公共网络或互联网。服务电脑关机或休眠后，同事无法访问。
+
+### 1. 首次准备安装包
+
+1. 在普通 PowerShell 运行 [uv 官方安装程序](https://docs.astral.sh/uv/getting-started/installation/)，然后重新打开 PowerShell，运行 `uv --version` 确认可用。首次初始化需要联网下载 Python 3.12 和后端依赖。
+
+   ```powershell
+   powershell -ExecutionPolicy ByPass -c "Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression"
+   ```
+
+2. 从项目 GitHub Releases 下载同一版本的 **两个附件**，即 `worklog-ocr-v1.2.3.zip` 和 `worklog-ocr-v1.2.3.zip.sha256`。版本号以实际发布为准。请勿使用 GitHub 自动生成的 Source code 压缩包。
+3. 在下载目录打开 PowerShell，替换第一行的文件名，运行以下命令。若校验失败，请停止安装并重新下载两个附件。
+
+   ```powershell
+   $zip = ".\worklog-ocr-v1.2.3.zip"
+   $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+   if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "SHA-256 校验失败" }
+   ```
+
+4. 校验通过后，在同一个窗口运行以下首次安装命令。示例将文件放在当前用户目录下的新文件夹 `WorklogServer`。**已有安装请直接看「日常维护、离线更新与回滚」**。
+
+   ```powershell
+   $root = Join-Path $HOME "WorklogServer"
+   New-Item -ItemType Directory -Path $root -ErrorAction Stop
+   Expand-Archive -LiteralPath $zip -DestinationPath "$root\current" -ErrorAction Stop
+   Copy-Item "$root\current\deploy\win\*.bat" -Destination $root
+   ```
+
+   确认 `WorklogServer\current\VERSION` 存在，5 个中文批处理文件与 `current` 文件夹并列。之后都双击外层文件。
+
+### 2. 初始化与放行端口
+
+双击 **初始化安装.bat**，默认会生成外层 `.env` 并安装依赖。窗口询问仓库名时，只输入类似 `Tomcao1013/worklog-ocr` 的 `owner/repo`。暂时只用本地包更新可直接回车。
+
+- 公开仓库的令牌留空。私有仓库请在 GitHub 创建 Fine-grained PAT，仅选该仓库，仓库权限设为 `Contents: Read-only`。在密码提示处粘贴，输入时不回显。可稍后在外层 `.env` 补填 `GITHUB_REPO` 和 `GITHUB_TOKEN`。
+- **记下窗口显示的 admin 初始密码**。重复初始化保留原配置。若首次安装中断，可在外层 `.env` 查看 `INIT_ADMIN_PASSWORD`。该值只用于空库建号，修改它不会重置已有用户密码。保护好 `.env`，切勿发送给同事或上传仓库。
+- 保持 `APP_ENV=production`、`SEED_DEMO=0` 和 `TRUST_PROXY_HEADERS=false`。不要用 Mac 开发机的 `.env` 覆盖这里的配置。
+
+确认公司网络属于「专用网络」后，在**管理员 PowerShell** 中运行一次以下命令。若公司统一管理防火墙，请联系 IT。若改过 `WORKLOG_PORT`，请同步修改规则和访问地址中的端口。
+
+```powershell
+New-NetFirewallRule -DisplayName "Worklog OCR" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -Profile Private
+```
+
+### 3. 开机与首次登录
+
+1. 双击 **启动服务.bat**，看到「服务已就绪」后，在本机打开 [工单核对](http://127.0.0.1:8000)。访问 [健康检查](http://127.0.0.1:8000/api/health) 可核对 `status` 为 `ok`，`version` 对应安装版本。
+2. 以 `admin` 和初始密码登录，立即点击右上角「修改密码」。在「账号管理」选择「新建账号」给每位财务分配独立账号。忘记密码时，由管理员在该页点击「重置密码」。同一 IP 默认 5 分钟内失败 10 次会锁定 5 分钟，请按提示等待后再试。
+3. 在「系统设置 → 识别服务」配置 OCR 并测试连接，默认 `mock` 只用于体验。发布包不带真实员工花名册，请在「主数据」导入实际花名册、核对工价和规格，检查并处理示例主数据。
+4. 从另一台公司电脑打开启动窗口显示的 `http://<局域网IPv4>:8000` 或 `http://<计算机名>:8000`。IP 经常变化时可请 IT 在路由器绑定固定地址。每次重启电脑后需再次双击 **启动服务.bat**。
+
+### 4. 日常维护、离线更新与回滚
+
+关停或升级前先通知同事保存工作，等识别任务处理完。关闭浏览器不会停服。
+
+| 操作 | 方法与结果 |
+|---|---|
+| 正常停服 | 双击 **关闭服务.bat**。修改外层 `.env` 后，先关停再启动。 |
+| 在线升级 | 双击 **更新版本.bat**。先下载并校验最新附件，通过后停服、备份数据库、切换程序、同步依赖并重启。版本相同则跳过。 |
+| 自动回滚 | 新版依赖同步失败或健康检查未通过时，脚本尝试恢复并重启旧版。请核对窗口中的版本与健康状态，出错时查看 `storage\run\server.log`。 |
+| 手动回滚 | 双击 **回滚版本.bat**。仅当外层有 `previous\` 时可回退一次。**仅切换程序版本，保留现有数据库、原图和配置**。 |
+
+在外层 `WorklogServer` 打开 PowerShell，可分别查看状态或手动备份。
+
+```powershell
+.\.venv\Scripts\python.exe .\current\deploy\manage.py status
+.\.venv\Scripts\python.exe .\current\deploy\manage.py backup
+```
+
+数据库 `storage\data\worklog.db` 的备份位于 `storage\backups\`，保留最近 30 份。备份文件不含 `storage\uploads\` 原图和外层 `.env`，请另行安全备份这两项。保留原 `APP_CONFIG_ENC_KEY` 才能读取数据库中的加密配置。
+
+**GitHub 无法访问时**，用其他电脑下载可信 Release 的 ZIP 和同名 `.zip.sha256`，将两个文件复制到公司机同一目录。无需解压，在 `WorklogServer` 中执行以下命令，路径及版本号按实际替换。离线包省去了访问 GitHub 的步骤，新依赖若不在 uv 缓存中仍需联网获取。
+
+```powershell
+.\.venv\Scripts\python.exe .\current\deploy\manage.py update --from-zip "D:\Downloads\worklog-ocr-v1.2.4.zip"
+```
+
+### 5. Mac 开发机发布新版本
+
+在准备发布的提交上，将 `vX.Y.Z` 换成新版本号，运行 `git tag vX.Y.Z && git push origin vX.Y.Z`。等待 GitHub Actions 的 **Windows LAN release** 测试、构建和发布完成，确认 Releases 中已出现 ZIP 及 SHA-256 两个附件，再通知公司机更新。

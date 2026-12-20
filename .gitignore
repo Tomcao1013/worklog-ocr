@@ -17,6 +17,7 @@ frontend/.vite/
 
 # Local runtime storage (keep directory structure only)
 storage/run/
+storage/backups/
 storage/data/*
 !storage/data/.gitkeep
 storage/uploads/*
@@ -24,6 +25,14 @@ storage/uploads/*
 
 # Local Golden Set workshop photos (may contain PII/payroll info)
 backend/eval/images/
+
+# Local employee roster (contains personal information)
+backend/app/data/employee-db.xls
+
+# Windows release staging and assets
+release_stage/
+worklog-ocr-*.zip
+worklog-ocr-*.zip.sha256
 
 # OS / Editor
 .DS_Store

@@ -70,8 +70,18 @@ def seed_default_users(db: Session) -> None:
     if has_any_user and not settings.SEED_DEMO:
         return
 
+    users = DEFAULT_USERS
+    if settings.requires_production_security and not settings.SEED_DEMO:
+        init_password = settings.INIT_ADMIN_PASSWORD.strip()
+
+        if len(init_password) < 8:
+            raise RuntimeError(
+                "INIT_ADMIN_PASSWORD (min 8 chars) must be set to initialize admin user in production"
+            )
+        users = [("admin", init_password, "系统管理员", "admin")]
+
     created = False
-    for username, password, display_name, role in DEFAULT_USERS:
+    for username, password, display_name, role in users:
         existing = db.scalar(select(User).where(User.username == username))
         if existing is None:
             db.add(

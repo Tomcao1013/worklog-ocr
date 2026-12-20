@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from app.api import admin, admin_settings, auth, files, finance, master_data
@@ -14,7 +17,7 @@ from app.services.settings_service import SettingsService
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    settings.validate_secret_key()
+    settings.validate_production_security()
     # Ensure upload & DB directories exist, create tables, migrate columns, recover & seed
     _ = settings.resolved_upload_dir
     _ = settings.resolved_database_url
@@ -54,4 +57,41 @@ app.include_router(files.router, prefix="/api")
 
 @app.get("/api/health")
 def health_check(db: Session = Depends(get_db)) -> dict[str, str]:
-    return {"status": "ok", "ocr_provider": SettingsService.get_effective(db).ocr_provider}
+    return {
+        "status": "ok",
+        "ocr_provider": SettingsService.get_effective(db).ocr_provider,
+        "version": settings.resolved_app_version,
+    }
+
+
+def mount_frontend_static(app: FastAPI, dist_dir: Path | None) -> None:
+    if dist_dir is None:
+        return
+    root = dist_dir.resolve()
+    index = (root / "index.html").resolve()
+    if not index.is_relative_to(root) or not index.is_file():
+        return
+
+    assets = (root / "assets").resolve()
+    if assets.is_relative_to(root) and assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404)
+
+        # Avoid resolving absolute, UNC or drive-qualified request paths on Windows.
+        relative = Path(full_path)
+        if not relative.anchor and ".." not in relative.parts and ":" not in full_path:
+            try:
+                target = (root / relative).resolve()
+                if target.is_relative_to(root) and target.is_file():
+                    return FileResponse(target)
+            except (OSError, RuntimeError, ValueError):
+                # Invalid filenames and symlink loops cannot be static files.
+                pass
+        return FileResponse(index)
+
+
+mount_frontend_static(app, settings.resolved_frontend_dist_dir)

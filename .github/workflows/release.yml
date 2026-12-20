@@ -1,0 +1,124 @@
+name: Windows LAN release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '版本号（如 v1.2.3）。留空使用所选标签，分支则生成 v0.0.0-manual.<run_id>'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: '3.12'
+      TAG: ${{ inputs.tag || github.ref_type == 'tag' && github.ref_name || format('v0.0.0-manual.{0}', github.run_id) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[A-Za-z0-9._+-]+$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG" && [[ $(git rev-parse "refs/tags/$TAG^{commit}") != $(git rev-parse HEAD) ]]; then
+            echo "::error::Tag already points to a different commit. Select the matching ref."
+            exit 1
+          fi
+          echo "Release tag: $TAG ($GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: astral-sh/setup-uv@v5
+      - name: Check backend
+        working-directory: backend
+        run: |
+          uv python install 3.12
+          uv sync --frozen
+          uv run ruff check
+
+      # The original XLS import tests need 73 rows. Keep the private roster off the runner.
+      - name: Test backend with a synthetic XLS fixture
+        working-directory: backend
+        env:
+          EMPLOYEE_DB_PATH: ${{ runner.temp }}/employee-db.xls
+        run: |
+          uv run --no-project --with xlwt==1.3.0 python - <<'PY'
+          import os
+          import xlwt
+
+          rows = [
+              ("工号", "姓名", "车间"),
+              (6, "曹亦民", "生产部"), (7, "曹 静", "财务部"),
+              (71, "王贺芳", "工艺品　车间"), (400, "王水芬", "拣毛车间"),
+              (504, "方琴", "毛条车间"), (506, "马玲", "毛条车间"),
+          ]
+          codes = [*range(8, 65), 401, 503, 505, 514, 516, 524, 526, 542, 545, 762]
+          rows.extend((code, f"员工{code}", "毛条车间") for code in codes)
+          book = xlwt.Workbook()
+          sheet = book.add_sheet("员工")
+          for i, row in enumerate(rows):
+              for j, value in enumerate(row):
+                  sheet.write(i, j, value)
+          book.save(os.environ["EMPLOYEE_DB_PATH"])
+          PY
+          uv run pytest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Package release and verify contents
+        shell: bash
+        run: |
+          mkdir release_stage
+          git archive HEAD -- backend/app backend/pyproject.toml backend/uv.lock \
+            deploy/manage.py 'deploy/win/*.bat' .env.example \
+            ':(exclude)backend/app/data/employee-db.*' | tar -x -C release_stage
+          cp -R frontend/dist release_stage/frontend_dist
+          printf '%s\n' "$TAG" > release_stage/VERSION
+
+          # zipfile marks non-ASCII batch script names as UTF-8 for Windows Explorer.
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          root = Path("release_stage")
+          forbidden = {".env", ".venv", "node_modules", "storage", "tests", "docs", "plan", "__pycache__"}
+          required = {"VERSION", ".env.example", "backend/app/main.py", "backend/pyproject.toml",
+                      "backend/uv.lock", "deploy/manage.py", "frontend_dist/index.html"}
+          required.update(f"deploy/win/{name}.bat" for name in
+                          ("初始化安装", "启动服务", "关闭服务", "更新版本", "回滚版本"))
+          with ZipFile(f"worklog-ocr-{os.environ['TAG']}.zip", "x", ZIP_DEFLATED) as archive:
+              for path in sorted(root.rglob("*")):
+                  relative = path.relative_to(root)
+                  if path.is_symlink() or forbidden.intersection(relative.parts):
+                      raise SystemExit(f"Unexpected release path: {relative}")
+                  if path.is_file():
+                      archive.write(path, relative)
+              missing = required.difference(archive.namelist())
+              if missing:
+                  raise SystemExit(f"Missing release files: {sorted(missing)}")
+          PY
+          sha256sum "worklog-ocr-$TAG.zip" > "worklog-ocr-$TAG.zip.sha256"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "worklog-ocr-$TAG.zip" "worklog-ocr-$TAG.zip.sha256" \
+            --target "$GITHUB_SHA" --title "$TAG" --generate-notes

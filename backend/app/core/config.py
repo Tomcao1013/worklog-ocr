@@ -1,5 +1,8 @@
+import os
 from pathlib import Path
+from typing import Any
 
+from cryptography.fernet import Fernet
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,10 +19,17 @@ _PLACEHOLDER_SECRET_KEYS = {
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(ROOT_DIR / ".env", BACKEND_DIR / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def __init__(self, **values: Any) -> None:
+        # Later files override earlier ones. Respect explicit _env_file=None in tests.
+        files = [ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+        if external := os.environ.get("WORKLOG_ENV_FILE"):
+            files.append(Path(external))
+        values.setdefault("_env_file", files)
+        super().__init__(**values)
 
     APP_ENV: str = "development"
     SECRET_KEY: str = DEFAULT_SECRET_KEY
@@ -31,9 +41,15 @@ class Settings(BaseSettings):
         "http://localhost:4173,http://127.0.0.1:4173"
     )
     SEED_DEMO: bool = False
+    INIT_ADMIN_PASSWORD: str = ""
+    TRUST_PROXY_HEADERS: bool = False
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=10, gt=0)
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=300, gt=0)
+    LOGIN_RATE_LIMIT_LOCKOUT_SECONDS: int = Field(default=300, gt=0)
 
     DATABASE_URL: str = "sqlite:///../storage/data/worklog.db"
     UPLOAD_DIR: str = "../storage/uploads"
+    FRONTEND_DIST_DIR: str = ""
     EMPLOYEE_DB_PATH: str = "app/data/employee-db.xls"
 
     OCR_PROVIDER: str = "mock"
@@ -63,14 +79,45 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
+    @property
+    def requires_production_security(self) -> bool:
+        return self.APP_ENV.strip().lower() != "development"
+
+
     def validate_secret_key(self) -> None:
-        if (
-            self.APP_ENV.strip().lower() != "development"
-            and self.SECRET_KEY.strip() in _PLACEHOLDER_SECRET_KEYS
-        ):
+        key = self.SECRET_KEY.strip()
+        if self.requires_production_security and (key in _PLACEHOLDER_SECRET_KEYS or len(key) < 32):
             raise RuntimeError(
-                "SECRET_KEY must be set to a strong non-default value when APP_ENV != 'development'"
+                "SECRET_KEY must be a non-default value of at least 32 characters in production"
             )
+
+    def validate_production_security(self) -> None:
+        if not self.requires_production_security:
+            return
+        self.validate_secret_key()
+        try:
+            Fernet(self.APP_CONFIG_ENC_KEY.strip().encode())
+        except ValueError as exc:
+            raise RuntimeError(
+                "APP_CONFIG_ENC_KEY must be a valid 32-byte url-safe base64 Fernet key"
+            ) from exc
+
+    @property
+    def resolved_frontend_dist_dir(self) -> Path | None:
+        candidates = [ROOT_DIR / "frontend_dist", ROOT_DIR / "frontend" / "dist"]
+        if self.FRONTEND_DIST_DIR:
+            candidates.insert(0, BACKEND_DIR / self.FRONTEND_DIST_DIR)
+        for directory in candidates:
+            if (directory / "index.html").is_file():
+                return directory.resolve()
+        return None
+
+    @property
+    def resolved_app_version(self) -> str:
+        try:
+            return (ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip() or "dev"
+        except FileNotFoundError:
+            return "dev"
 
     @property
     def resolved_database_url(self) -> str:
@@ -98,7 +145,6 @@ class Settings(BaseSettings):
         if not p.is_absolute():
             p = (BACKEND_DIR / p).resolve()
         return p
-
 
 
 settings = Settings()

@@ -66,6 +66,8 @@ worklog-ocr/
 
 ## 快速启动
 
+在公司 Windows 电脑部署，请直接看 [局域网部署与发版指南](#公司-windows-电脑局域网部署与发版指南)。
+
 在 Mac 上，双击项目根目录的 **`打开工单核对.command`**，网站就绪后会打开 [工单核对](http://localhost:5173)。重复打开会复用现有服务。用完双击 **`关闭工单核对.command`**。只关闭浏览器不会停止服务。
 
 两个快捷入口都调用根目录的 `worklog.sh`。首次运行需要 `uv` 和 Node.js（含 npm），脚本会在缺少运行环境时安装项目依赖。以下命令可直接在项目根目录执行。
@@ -92,9 +94,42 @@ npm install
 npm run dev
 ```
 
-首次启动后端会自动创建 SQLite 数据库（`storage/data/worklog.db`），初始化默认主数据种子与默认演示账号：
+本地开发环境（`APP_ENV=development`）首次启动会在 `storage/data/worklog.db` 建库并初始化示例主数据。下列账号仅用于开发或显式开启的演示环境。
+
 - 管理员：`admin` / `admin123`
 - 财务人员：`finance1` / `finance123`、`finance2` / `finance123`
+
+## 公司 Windows 电脑局域网部署与发版指南
+
+公司机只需安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。FastAPI 用同一个 `8000` 端口提供网页、静态资源和 `/api`，无需额外运行 Vite、配置跨域或安装 Docker、Node.js、Git。**只在可信公司内网使用**，HTTP 会明文传输密码和登录令牌。不要将该端口映射到公网。
+
+### Mac 开发机发版
+
+确保目标提交包含工作流和部署脚本，仓库已启用 GitHub Actions 并允许工作流写入 Releases。在待发布提交上执行以下命令，将 `vX.Y.Z` 换成未使用的实际版本号。
+
+```bash
+git tag vX.Y.Z && git push origin vX.Y.Z
+```
+
+[Windows LAN release](.github/workflows/release.yml) 使用 Python 3.12 检查后端并运行测试，再用 Node.js 22 执行 `npm ci` 和 `npm run build`。通过检查后，GitHub Release 会附带 `worklog-ocr-<tag>.zip` 和同名 `.zip.sha256`。
+
+本地跑全量测试时，既有集成测试依赖 `backend/app/data/employee-db.xls`，也可通过 `EMPLOYEE_DB_PATH` 指向符合测试样例的 XLS。CI 用隔离的 `xlwt` 临时合成该测试表。Windows 发布包不含测试表、本机员工花名册、密钥或业务数据。
+
+也可在 Actions 中手动运行并填写版本号。留空时使用所选标签，选分支时自动生成 `v0.0.0-manual.<run_id>`。手动运行同样会发布 Release，公司机下次更新会查询最新发布。
+
+### 公司机首次安装与维护
+
+1. 安装 uv，按 [Windows 操作清单](USAGE.md#五公司-windows-电脑局域网部署与发版指南) 校验首个 Release 的 SHA-256。将 ZIP 内容解压到 `WorklogServer\current\`，复制 `current\deploy\win\` 下 5 个 `.bat` 到外层 `WorklogServer\`。
+2. 双击外层 **初始化安装.bat**。按提示输入 `owner/repo`，私有库配置只授权该仓库、`Contents: Read-only` 的 Fine-grained PAT。记下首次显示的管理员密码。
+3. 在管理员 PowerShell 执行安装窗口给出的防火墙命令，仅向专用网络（`Private`）开放 TCP 8000。双击 **启动服务.bat**，用 `admin` 登录本机并立即修改密码，创建财务账号、配置 OCR、核对主数据，再将窗口显示的局域网地址交给同事。
+4. 双击 **关闭服务.bat** 停服。**更新版本.bat** 会校验发布包、停服备份、替换版本并重启。依赖同步或健康检查失败会尝试自动回滚。也可用 **回滚版本.bat** 恢复上个程序版本，数据库和原图保留当前内容。GitHub 不可达时可用 `update --from-zip`，完整命令见操作清单。
+
+### 运行配置与登录保护
+
+- 运维脚本通过 `WORKLOG_ENV_FILE` 优先加载外层 `.env`，注入数据库、上传目录及前端目录的绝对路径。程序在 `current\`，外层 `.venv\` 与 `storage\` 跨版本复用。`GET /api/health` 的 `version` 取自 `VERSION`，开发态缺失时返回 `dev`。
+- 保持 `APP_ENV=production` 和 `SEED_DEMO=0`。启动要求非占位的 `SECRET_KEY`（至少 32 字符）和有效 Fernet 密钥 `APP_CONFIG_ENC_KEY`。空库以至少 8 字符的 `INIT_ADMIN_PASSWORD` 仅创建 `admin`。开启 `SEED_DEMO=1` 会跳过生产校验并补齐演示账号，严禁在公司机开启。
+- 固定 `--workers 1`，SQLite 使用 WAL 和 5 秒锁等待。默认按 IP 和“IP + 规范化用户名”分别统计失败。300 秒内第 10 次失败即锁定 300 秒，返回 HTTP 429、`Retry-After` 剩余秒数和中文提示。成功登录清除该账号在该 IP 下的失败记录，IP 总计保留。参数见 [配置模板](.env.example) 的 `LOGIN_RATE_LIMIT_*`。
+- `TRUST_PROXY_HEADERS=false` 时使用直连 IP。只有可信代理覆盖 `X-Forwarded-For` 且客户端无法绕过代理时，才可设为 `true` 读取首个地址。管理员重置密码沿用「账号管理」和 `PATCH /api/admin/users/{user_id}`。
 
 ## 配置 DeepSeek V4.1 Flash（真实视觉 OCR）
 
