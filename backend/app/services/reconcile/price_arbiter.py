@@ -270,7 +270,7 @@ def check_price_against_master(
         return [
             FlagItem(
                 code="PRICE_CONFLICT",
-                severity="warning",
+                severity="info",
                 field="unit_price",
                 message=f"单价 {actual_price} 与工价库标准价 {master_price} 不一致",
                 suggested_value=float(master_price),

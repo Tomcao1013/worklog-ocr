@@ -190,7 +190,7 @@ L3 接收「单据头 + 行列表 + 日格列表 + 主数据快照 + 跨单查�
      - 优先按 `linked_row_refs`（标准化去空格后匹配 `emp_label_raw`）精准分配给被大括号覆盖的行；
      - 未被 `linked_row_refs` 命中的底部行，若存在唯一同工序候选价格则兜底绑定并打黄灯 `PRICE_INFERRED_BY_PROCESS`。
    - 工价库复核：以 `(normalized_product, process_type)` 查 `piece_rates`（支持按 `workshop` 优先、通用兜底）：
-     - 查到标准价且 `abs(unit_price - standard_price) > Decimal("0.0001")` → 黄灯 `PRICE_CONFLICT`（附 `suggested_value = standard_price`）；
+     - 查到标准价且 `abs(unit_price - standard_price) > Decimal("0.0001")` → `PRICE_CONFLICT`（`info`，附 `suggested_value = standard_price`），行内显示灰色「与工价库不同」标签，不触发黄灯；
      - 查不到 → `RATE_NOT_IN_MASTER`（`info`），在复核区顶部汇总提示，不触发黄灯。
 
 3. **工号后缀拆解与花名册匹配（`employee_matcher.py`）**
@@ -238,12 +238,12 @@ L3 接收「单据头 + 行列表 + 日格列表 + 主数据快照 + 跨单查�
 | 🟡 `warning` | record | `LOW_CONFIDENCE` | 置信度 `< OCR_LOW_CONFIDENCE_THRESHOLD (0.85)` | 对照原图确认 |
 | 🟡 `warning` | record | `PARSE_ERROR` | 字段文本无法自动转数值 | 手工修正数值 |
 | 🟡 `warning` | record | `UNKNOWN_EMP_ID` | 工号不在花名册中 | 填姓名/补花名册或确认暂录 |
-| 🟡 `warning` | record | `PRICE_CONFLICT` | 单价与工价库不一致（附 `suggested_value`） | 一键「用图面」或「用工价库」 |
 | 🟡 `warning` | record | `PRICE_INFERRED_BY_PROCESS` | 底部单价为推断匹配 | 核对红字单价并确认 |
 | 🟡 `warning` | record | `MISSING_ROW_TOTAL` | 合计列缺失，已用日格求和兜底 | 核对日格并确认数量 |
 | 🟡 `warning` | record | `ROW_SUM_MISMATCH` | 行内日格求和 ≠ 行合计 | 展开日格核对，改数或确认以合计为准 |
 | 🟡 `warning` | record | `DUPLICATE_ENTRY` | 同单号+工号+工序+单价重复 | 删除重复行或确认 |
 | ℹ️ `info` | sheet | `DATE_SEQ_ANOMALY` / `GRAND_TOTAL_MISSING` | 日期序列跳变（附建议值）/ 无底部总计 | 仅展示参考，不触发黄灯 |
+| ℹ️ `info` | record | `PRICE_CONFLICT` | 单价与工价库不同（附 `suggested_value`） | 行内灰色标签，可一键改用工价库单价 |
 | ℹ️ `info` | record | `RATE_NOT_IN_MASTER` | 工价库未收录该品名/工序 | 在复核区顶部汇总提示，不计入待确认 |
 
 **单据红绿灯判定 (`triage_status`)**：

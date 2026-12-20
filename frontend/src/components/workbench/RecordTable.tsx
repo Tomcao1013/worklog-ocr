@@ -98,7 +98,7 @@ const PROCESS_META: Record<ProcessType, { label: string; shortLabel: string; bad
 }
 
 const FLAG_LABELS: Record<string, string> = {
-  PRICE_CONFLICT: '单价冲突',
+  PRICE_CONFLICT: '与工价库不同',
   ALTERED_HANDWRITING: '字迹涂改',
   ROW_SUM_MISMATCH: '日格与合计不符',
   UNKNOWN_EMP_ID: '未知工号',
@@ -147,6 +147,7 @@ interface StatusItem {
 function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number) {
   const errors: StatusItem[] = []
   const warnings: StatusItem[] = []
+  const notes: StatusItem[] = []
   const details: StatusItem[] = []
   const flags = record.flags || []
   const confidenceLabel = `低置信 ${formatPercent(record.confidence)}`
@@ -157,7 +158,9 @@ function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number) {
     if (flag.resolved) details.push({ label, tone: 'emerald', flag })
     else if (flag.severity === 'error') errors.push({ label, tone: 'rose', flag })
     else if (flag.severity === 'warning') warnings.push({ label, tone: 'amber', flag })
-    else details.push({ label, tone: 'blue', flag })
+    else if (flag.severity === 'info' && flag.code === 'PRICE_CONFLICT') {
+      notes.push({ label, tone: 'slate', flag })
+    } else details.push({ label, tone: 'blue', flag })
   }
   // During local edits the server may not have supplied a validation flag yet.
   if (
@@ -167,7 +170,7 @@ function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number) {
   ) {
     warnings.push({ label: confidenceLabel, tone: 'amber' })
   }
-  const items = [...errors, ...warnings]
+  const items = [...errors, ...warnings, ...notes]
   if (record.is_manually_edited) items.push({ label: '已改', tone: 'violet' })
   if (record.ocr_snapshot === null) items.push({ label: '新增', tone: 'violet' })
   return { items, details }
@@ -190,15 +193,17 @@ function RecordIssues({
         const price = flag?.code === 'PRICE_CONFLICT' && !flag.resolved
           ? parseSuggestedNumber(flag.suggested_value)
           : null
+        const canApplyPrice = price !== null && !!onApplyPrice
+        const canToggleFlag = flag?.severity === 'warning' && !!onToggleFlag
         return (
           <div key={`${flag?.code || label}-${index}`} className="flex items-start gap-2 text-[11px]">
             <Badge size="xs" tone={tone}>
               {flag?.resolved ? `${label} · 已确认` : label}
             </Badge>
             {flag && <span className="min-w-0 flex-1 wrap-anywhere text-slate-600">{flag.message}</span>}
-            {flag?.severity === 'warning' && onToggleFlag && (
+            {(canApplyPrice || canToggleFlag) && (
               <div className="flex shrink-0 items-center gap-1">
-                {price !== null && onApplyPrice && (
+                {canApplyPrice && (
                   <button
                     type="button"
                     onClick={() => onApplyPrice(price)}
@@ -207,17 +212,19 @@ function RecordIssues({
                     改用 {formatUnitPrice(price)}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onToggleFlag(flag.code)}
-                  className={`cursor-pointer rounded-md px-1.5 py-0.5 font-medium ${
-                    flag.resolved
-                      ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
-                      : 'bg-amber-200/80 text-amber-950 hover:bg-amber-300'
-                  }`}
-                >
-                  {flag.resolved ? '撤销确认' : price !== null ? '保留图面' : '确认无误'}
-                </button>
+                {canToggleFlag && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleFlag(flag.code)}
+                    className={`cursor-pointer rounded-md px-1.5 py-0.5 font-medium ${
+                      flag.resolved
+                        ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                        : 'bg-amber-200/80 text-amber-950 hover:bg-amber-300'
+                    }`}
+                  >
+                    {flag.resolved ? '撤销确认' : price !== null ? '保留图面' : '确认无误'}
+                  </button>
+                )}
               </div>
             )}
           </div>

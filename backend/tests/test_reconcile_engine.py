@@ -470,6 +470,7 @@ def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():
     assert "DUPLICATE_ENTRY" in _flag_codes(rec0.flags)
     pc_flags = [f for f in rec0.flags if f.code == "PRICE_CONFLICT"]
     assert len(pc_flags) == 1
+    assert pc_flags[0].severity == "info"
     assert Decimal(str(pc_flags[0].suggested_value)) == Decimal("2.30")
     assert conflict.triage_status == "yellow"
 
@@ -490,7 +491,6 @@ def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():
                 process_type="main",
                 quantity=100,
                 unit_price=Decimal("2.25"),  # conflicts with 2.30
-                resolved_flags=["PRICE_CONFLICT"],
                 daily_cells=[EditableDailyCellInput(col_index=1, value=100)],
             ),
             EditableRecordInput(
@@ -509,9 +509,12 @@ def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():
     assert val.records[0].staff_name == "员工506"
     assert val.records[0].workshop == "毛条车间"
     assert val.records[0].amount == Decimal("225.00")
+    assert "PRICE_CONFLICT" in _flag_codes(val.records[0].flags)
     assert val.records[1].staff_name == ""
     assert not any(f.severity == "error" for f in val.records[1].flags)
     assert val.error_count == 0
+    assert val.warning_count == 1  # UNKNOWN_EMP_ID only
+    assert val.unresolved_warning_count == 0
     assert val.triage_status == "green"
     assert val.auto_verify_eligible is True
 
