@@ -536,3 +536,33 @@ def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():
     assert err_val.triage_status == "red"
     assert err_val.auto_verify_eligible is False
     assert err_val.error_count >= 2
+
+
+def test_missing_master_rate_is_info_and_keeps_sheet_green():
+    master = _sample_master()
+    master.piece_rates.clear()
+    sheet_in = EditableSheetInput(
+        sheet_no="0019001",
+        normalized_product="撕片",
+        main_unit_price=Decimal("2.30"),
+        upper_grand_total=100,
+        records=[
+            EditableRecordInput(
+                row_index=0,
+                section="upper_main",
+                staff_code="506",
+                staff_name="员工506",
+                workshop="毛条车间",
+                process_type="main",
+                quantity=100,
+                unit_price=Decimal("2.30"),
+                daily_cells=[EditableDailyCellInput(col_index=1, value=100)],
+            )
+        ],
+    )
+
+    val = revalidate_sheet_state(sheet_in, master)
+
+    assert any(f.code == "RATE_NOT_IN_MASTER" and f.severity == "info" for f in val.records[0].flags)
+    assert val.triage_status == "green"
+    assert val.warning_count == 0

@@ -41,6 +41,7 @@ import { NarrowScreenGuard } from '../../components/ui/EmptyState'
 import { Modal } from '../../components/ui/Modal'
 import { useToast } from '../../components/ui/Toast'
 import { ImageViewer } from '../../components/workbench/ImageViewer'
+import PriceLibraryNotice from '../../components/workbench/PriceLibraryNotice'
 import { RecordTable, type FocusField, type FocusTarget } from '../../components/workbench/RecordTable'
 import { formatAnnotationPrefix, ReviewTimeline } from '../../components/workbench/ReviewTimeline'
 import { SheetHeaderCard } from '../../components/workbench/SheetHeaderCard'
@@ -1948,6 +1949,7 @@ export function FinanceWorkbenchPage() {
                 editedCount={readonlyCounts.edited}
                 adminIssueCount={readonlyCounts.issues}
               />
+              <PriceLibraryNotice recordIssues={validation.record_issues} />
 
               {showSheetHeader && activeImage && (
                 <SheetHeaderCard

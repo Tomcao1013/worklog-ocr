@@ -38,6 +38,7 @@ import { NarrowScreenGuard } from '../../components/ui/EmptyState'
 import { Modal } from '../../components/ui/Modal'
 import { useToast } from '../../components/ui/Toast'
 import { ImageViewer } from '../../components/workbench/ImageViewer'
+import PriceLibraryNotice from '../../components/workbench/PriceLibraryNotice'
 import {
   RecordTable,
   type FocusField,
@@ -864,6 +865,7 @@ export function AdminReviewPage() {
                 editedCount={filterCounts.edited}
                 adminIssueCount={filterCounts.issues}
               />
+              <PriceLibraryNotice recordIssues={submission.validation?.record_issues} />
 
               {/* Issue navigation strip for admin review */}
               {navigationIssues.length > 0 && (

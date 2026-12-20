@@ -256,7 +256,7 @@ def check_price_against_master(
         return [
             FlagItem(
                 code="RATE_NOT_IN_MASTER",
-                severity="warning",
+                severity="info",
                 field="unit_price",
                 message=f"工价库未找到「{label} / {process_type}」的标准单价",
                 meta={"product_key": product_key, "process_type": process_type},
