@@ -283,7 +283,7 @@ def test_secret_blank_preserves_and_clear_deletes(db_session: tuple[Session, Use
     assert api_key_item["source"] == "default"
     assert api_key_item["has_value"] is False
     assert api_key_item["value"] == ""
-    assert api_key_item["version"] == 0
+    assert api_key_item["version"] == 2
     assert db.get(AppSetting, "ocr.api_key") is None
     assert SettingsService.get_effective(db, cfg=cfg).ocr_api_key == ""
 

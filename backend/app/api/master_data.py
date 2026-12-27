@@ -1,6 +1,10 @@
 import csv
+import hashlib
+import hmac
 import io
+import json
 import re
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -10,6 +14,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -17,16 +22,19 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import Integer, case, cast, func, not_, or_, select
+from pydantic import BaseModel, Field
+from sqlalchemy import Integer, Select, case, cast, func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import require_admin
 from app.models import (
     Employee,
     PieceRate,
     SpecVocabulary,
+    Submission,
     SubmissionImage,
     User,
     WorkRecord,
@@ -37,8 +45,6 @@ from app.schemas import (
     EmployeeListResponse,
     EmployeeOut,
     EmployeeUpdate,
-    ImportRowResult,
-    MasterDataImportResult,
     PieceRateCreate,
     PieceRateListResponse,
     PieceRateOut,
@@ -48,6 +54,8 @@ from app.schemas import (
     SpecVocabularyOut,
     SpecVocabularyUpdate,
 )
+from app.schemas import ImportRowResult as BaseImportRow
+from app.schemas import MasterDataImportResult as BaseImportResult
 from app.services.audit import log_audit
 from app.services.employee_import import (
     EMPLOYEE_HEADER_MAP,
@@ -56,6 +64,7 @@ from app.services.employee_import import (
     find_header_row_index,
     read_spreadsheet_rows,
 )
+from app.services.reconcile.sheet_parser import validate_safe_alias_pattern
 from app.services.settings_service import SettingsService
 
 router = APIRouter(prefix="/admin/master-data", tags=["admin-master-data"])
@@ -173,11 +182,7 @@ def _parse_positive_price(value: Any) -> Decimal | None:
 def _validate_alias_regex(vocab_type: str, raw_pattern: str) -> str | None:
     if vocab_type != "alias_rule":
         return None
-    try:
-        re.compile(raw_pattern)
-    except re.error as exc:
-        return f"无效的正则表达式: {exc}"
-    return None
+    return validate_safe_alias_pattern(raw_pattern)[1]
 
 
 def _sanitize_excel_cell(value: Any) -> Any:
@@ -231,8 +236,99 @@ def _build_export_response(
     )
 
 
+class FieldDiff(BaseModel):
+    field: str
+    label: str
+    before: str
+    after: str
+
+
+class ImportRowResult(BaseImportRow):
+    field_diffs: list[FieldDiff] = Field(default_factory=list)
+
+
+class MasterDataImportResult(BaseImportResult):
+    rows: list[ImportRowResult]
+    preview_token: str | None
+    error_rows: list[ImportRowResult]
+
+
+_FIELD_LABELS = {
+    'name': '姓名', 'workshop': '车间', 'is_active': '状态', 'unit_price': '单价',
+    'remark': '备注', 'category': '分类', 'canonical_value': '规范值', 'priority': '优先级',
+}
+
+
+def _display_fields(item: Any) -> dict[str, str]:
+    result = {}
+    for field in _FIELD_LABELS:
+        if not hasattr(item, field):
+            continue
+        value = getattr(item, field)
+        if isinstance(value, bool):
+            value = '启用' if value else '停用'
+        elif isinstance(value, Decimal) and value == value.quantize(Decimal('0.01')):
+            value = f'{value:.2f}'
+        result[field] = '' if value is None else str(value)
+    return result
+
+
+def _diffs(before: dict[str, str], item: Any) -> list[FieldDiff]:
+    return [
+        FieldDiff(field=k, label=_FIELD_LABELS[k], before=before[k], after=v)
+        for k, v in _display_fields(item).items() if before[k] != v
+    ]
+
+
+def _prepare_import(
+    db: Session, model: Any, file: UploadFile, dry_run: bool,
+    token: str | None, form_token: str | None,
+) -> tuple[bytes, list[Any], str | None]:
+    conflict = HTTPException(409, '数据或导入文件已发生变化，请重新预检后再确认导入')
+    if token is None:
+        token = form_token
+    elif form_token is not None and token != form_token:
+        raise conflict
+    stmt = select(model).order_by(model.id)
+    if dry_run:
+        expires = int(time.time()) + 900
+    else:
+        if not token or not token.strip():
+            raise HTTPException(400, '正式导入前必须先执行预检并提供 preview_token')
+        if not re.fullmatch(r'[0-9]{10}\.[0-9a-f]{64}', token):
+            raise conflict
+        expires = int(token.split('.')[0])
+        # SQLite ignores FOR UPDATE; reserve the writer before checking the snapshot.
+        if db.get_bind().dialect.name == 'sqlite':
+            conn = db.connection()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+        stmt = stmt.with_for_update()
+    items = list(db.scalars(stmt.execution_options(populate_existing=True)))
+    raw = file.file.read(MAX_IMPORT_BYTES + 1)
+    state = hashlib.sha256()
+    for item in items:
+        values = [getattr(item, col.key) for col in model.__table__.columns]
+        state.update(json.dumps(values, default=str).encode())
+    payload = f'{model.__tablename__}:{expires}:{hashlib.sha256(raw).hexdigest()}:{state.hexdigest()}'
+    signature = hmac.digest(settings.SECRET_KEY.encode(), payload.encode(), 'sha256').hex()
+    expected = f'{expires}.{signature}'
+    if not dry_run and token is not None and (
+        expires <= time.time() or not hmac.compare_digest(expected, token)
+    ):
+        raise conflict
+    return raw, items, expected if dry_run else None
+
+
+def _check_errors(dry_run: bool, skip_errors: bool, errors: list[str], db: Session) -> None:
+    if errors and not dry_run and not skip_errors:
+        db.rollback()
+        raise HTTPException(400, detail=errors)
+
+
 def _read_tabular_upload(
     file: UploadFile,
+    raw: bytes,
     header_map: dict[str, str],
     *,
     required_keys: set[str] | None = None,
@@ -246,7 +342,6 @@ def _read_tabular_upload(
             detail="仅支持 .csv、.xlsx 或 .xls 文件导入",
         )
 
-    raw = file.file.read()
     if not raw:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="导入文件为空")
     if len(raw) > MAX_IMPORT_BYTES:
@@ -321,19 +416,12 @@ def _piece_rate_out(rate: PieceRate) -> PieceRateOut:
 
 
 # ===== Employees =====
-@router.get("/employees", response_model=EmployeeListResponse)
-def list_employees(
+def _employee_query(
     q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
     workshop: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    sort: Literal["emp_code", "name", "workshop", "updated_at"] = Query(default="emp_code"),
-    order: Literal["asc", "desc"] = Query(default="asc"),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=200),
-    _admin: User = Depends(require_admin),
-    db: Session = Depends(get_db),
-) -> EmployeeListResponse:
+) -> Select:
     stmt = select(Employee)
     if is_active is not None:
         stmt = stmt.where(Employee.is_active.is_(is_active))
@@ -350,6 +438,19 @@ def list_employees(
             )
         )
 
+    return stmt
+
+
+@router.get("/employees", response_model=EmployeeListResponse)
+def list_employees(
+    stmt: Select = Depends(_employee_query),
+    sort: Literal["emp_code", "name", "workshop", "updated_at"] = Query(default="emp_code"),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> EmployeeListResponse:
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     if sort == "emp_code":
         order_clauses = _emp_code_order_clauses(desc=(order == "desc"))
@@ -376,12 +477,13 @@ def list_employees(
 @router.get("/employees/export")
 def export_employees(
     request: Request,
+    stmt: Select = Depends(_employee_query),
     format: Literal["xlsx", "csv"] | None = Query(default=None),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Response:
     fmt = _resolve_export_format(db, format)
-    rows = db.scalars(select(Employee).order_by(*_emp_code_order_clauses(), Employee.id.asc())).all()
+    rows = db.scalars(stmt.order_by(*_emp_code_order_clauses(), Employee.id.asc())).all()
     headers = ["emp_code", "name", "workshop", "is_active"]
     data = [[r.emp_code, r.name, r.workshop, "1" if r.is_active else "0"] for r in rows]
     log_audit(
@@ -411,6 +513,7 @@ def create_employee(
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"工号 {emp_code} 已存在")
     emp = Employee(
+        is_sample=False,
         emp_code=emp_code,
         name=name,
         workshop=(payload.workshop or "").strip() or "毛条车间",
@@ -465,6 +568,7 @@ def update_employee(
     if payload.is_active is not None:
         emp.is_active = payload.is_active
 
+    emp.is_sample = False
     emp.updated_at = utc_now()
     log_audit(
         db,
@@ -494,6 +598,7 @@ def delete_employee(
 
     if not hard:
         emp.is_active = False
+        emp.is_sample = False
         emp.updated_at = utc_now()
         log_audit(
             db,
@@ -535,17 +640,17 @@ def delete_employee(
 @router.post("/employees/import", response_model=MasterDataImportResult)
 def import_employees(
     request: Request,
+    preview_token: str | None = None,
+    form_token: str | None = Form(None, alias="preview_token"),
+    skip_errors: bool = False,
     file: UploadFile = File(...),
     dry_run: bool = Query(default=False),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
-    rows = _read_tabular_upload(
-        file,
-        EMPLOYEE_HEADER_MAP,
-        required_keys={"emp_code", "name"},
-    )
-    existing_map = {e.emp_code: e for e in db.scalars(select(Employee)).all()}
+    raw, items, token = _prepare_import(db, Employee, file, dry_run, preview_token, form_token)
+    rows = _read_tabular_upload(file, raw, EMPLOYEE_HEADER_MAP, required_keys={"emp_code", "name"})
+    existing_map = {e.emp_code: e for e in items}
 
     created = 0
     updated = 0
@@ -580,6 +685,8 @@ def import_employees(
 
         existing = existing_map.get(emp_code)
         if existing is not None:
+            before = _display_fields(existing)
+            existing.is_sample = False
             existing.name = name
             if workshop_raw != "":
                 existing.workshop = workshop_raw
@@ -588,10 +695,12 @@ def import_employees(
             existing.updated_at = utc_now()
             updated += 1
             row_results.append(
-                ImportRowResult(row=row_num, action="update", key=emp_code, message="更新员工")
+                ImportRowResult(row=row_num, action="update", key=emp_code, message="更新员工",
+                                field_diffs=_diffs(before, existing))
             )
         else:
             emp = Employee(
+                is_sample=False,
                 emp_code=emp_code,
                 name=name,
                 workshop=workshop_raw or "毛条车间",
@@ -606,6 +715,7 @@ def import_employees(
                 ImportRowResult(row=row_num, action="create", key=emp_code, message="新增员工")
             )
 
+    _check_errors(dry_run, skip_errors, errors, db)
     if dry_run:
         db.rollback()
     else:
@@ -626,26 +736,47 @@ def import_employees(
         dry_run=dry_run,
         errors=errors,
         rows=row_results,
+        preview_token=token,
+        error_rows=[r for r in row_results if r.action == "error"],
     )
 
 
 # ===== Piece Rates =====
-@router.get("/piece-rates", response_model=PieceRateListResponse)
-def list_piece_rates(
+@router.get("/piece-rates/impact")
+def piece_rate_impact(
+    product_key: str = Query(min_length=1),
+    process_type: Literal["main", "chemao", "chengmao"] = "main",
+    workshop: str = "",
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    stmt = (
+        select(Submission.status, func.count(Submission.id.distinct()))
+        .join(Submission.records)
+        .outerjoin(SubmissionImage, SubmissionImage.id == WorkRecord.image_id)
+        .where(
+            func.coalesce(func.nullif(SubmissionImage.normalized_product, ""), WorkRecord.product_spec)
+            == product_key.strip(),
+            WorkRecord.process_type == process_type,
+        )
+        .group_by(Submission.status)
+    )
+    if workshop.strip():
+        stmt = stmt.where(WorkRecord.workshop == workshop.strip())
+    counts = dict(db.execute(stmt).all())
+    return {
+        "affected_pending_count": sum(counts.get(s, 0) for s in ("draft", "pending_review", "rejected")),
+        "approved_frozen_count": counts.get("approved", 0),
+    }
+
+
+def _piece_rate_query(
     q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
     process_type: str | None = Query(default=None),
     workshop: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    sort: Literal["product_key", "process_type", "unit_price", "updated_at"] = Query(
-        default="product_key"
-    ),
-    order: Literal["asc", "desc"] = Query(default="asc"),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=200),
-    _admin: User = Depends(require_admin),
-    db: Session = Depends(get_db),
-) -> PieceRateListResponse:
+) -> Select:
     stmt = select(PieceRate)
     if process_type and process_type in VALID_PROCESS_TYPES:
         stmt = stmt.where(PieceRate.process_type == process_type)
@@ -664,6 +795,19 @@ def list_piece_rates(
             )
         )
 
+    return stmt
+
+
+@router.get("/piece-rates", response_model=PieceRateListResponse)
+def list_piece_rates(
+    stmt: Select = Depends(_piece_rate_query),
+    sort: Literal["product_key", "process_type", "unit_price", "updated_at"] = Query(default="product_key"),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> PieceRateListResponse:
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     sort_col = {
         "product_key": PieceRate.product_key,
@@ -688,13 +832,14 @@ def list_piece_rates(
 @router.get("/piece-rates/export")
 def export_piece_rates(
     request: Request,
+    stmt: Select = Depends(_piece_rate_query),
     format: Literal["xlsx", "csv"] | None = Query(default=None),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Response:
     fmt = _resolve_export_format(db, format)
     rows = db.scalars(
-        select(PieceRate).order_by(
+        stmt.order_by(
             PieceRate.product_key.asc(), PieceRate.process_type.asc(), PieceRate.id.asc()
         )
     ).all()
@@ -748,6 +893,7 @@ def create_piece_rate(
         )
 
     rate = PieceRate(
+        is_sample=False,
         product_key=product_key,
         process_type=payload.process_type,
         unit_price=Decimal(str(payload.unit_price)).quantize(Decimal("0.0001")),
@@ -817,6 +963,7 @@ def update_piece_rate(
     if payload.remark is not None:
         rate.remark = payload.remark.strip() or None
 
+    rate.is_sample = False
     rate.updated_at = utc_now()
     log_audit(
         db,
@@ -846,6 +993,7 @@ def delete_piece_rate(
 
     if not hard:
         rate.is_active = False
+        rate.is_sample = False
         rate.updated_at = utc_now()
         log_audit(
             db,
@@ -892,16 +1040,17 @@ def delete_piece_rate(
 @router.post("/piece-rates/import", response_model=MasterDataImportResult)
 def import_piece_rates(
     request: Request,
+    preview_token: str | None = None,
+    form_token: str | None = Form(None, alias="preview_token"),
+    skip_errors: bool = False,
     file: UploadFile = File(...),
     dry_run: bool = Query(default=False),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
-    rows = _read_tabular_upload(file, PIECE_RATE_HEADER_MAP)
-    existing_map = {
-        (r.product_key, r.process_type, r.workshop): r
-        for r in db.scalars(select(PieceRate)).all()
-    }
+    raw, items, token = _prepare_import(db, PieceRate, file, dry_run, preview_token, form_token)
+    rows = _read_tabular_upload(file, raw, PIECE_RATE_HEADER_MAP)
+    existing_map = {(r.product_key, r.process_type, r.workshop): r for r in items}
 
     created = 0
     updated = 0
@@ -943,6 +1092,8 @@ def import_piece_rates(
         key = (product_key, process_type, workshop)
         existing = existing_map.get(key)
         if existing is not None:
+            before = _display_fields(existing)
+            existing.is_sample = False
             existing.unit_price = unit_price
             if is_active_raw != "":
                 existing.is_active = _parse_bool(data.get("is_active"), default=existing.is_active)
@@ -951,10 +1102,12 @@ def import_piece_rates(
             existing.updated_at = utc_now()
             updated += 1
             row_results.append(
-                ImportRowResult(row=row_num, action="update", key=row_key, message="更新工价")
+                ImportRowResult(row=row_num, action="update", key=row_key, message="更新工价",
+                                field_diffs=_diffs(before, existing))
             )
         else:
             rate = PieceRate(
+                is_sample=False,
                 product_key=product_key,
                 process_type=process_type,
                 unit_price=unit_price,
@@ -971,6 +1124,7 @@ def import_piece_rates(
                 ImportRowResult(row=row_num, action="create", key=row_key, message="新增工价")
             )
 
+    _check_errors(dry_run, skip_errors, errors, db)
     if dry_run:
         db.rollback()
     else:
@@ -991,26 +1145,19 @@ def import_piece_rates(
         dry_run=dry_run,
         errors=errors,
         rows=row_results,
+        preview_token=token,
+        error_rows=[r for r in row_results if r.action == "error"],
     )
 
 
 # ===== Spec Vocabularies =====
-@router.get("/vocabularies", response_model=SpecVocabularyListResponse)
-def list_vocabularies(
+def _vocabulary_query(
     q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
     vocab_type: str | None = Query(default=None),
     category: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    sort: Literal["priority", "raw_pattern", "vocab_type", "updated_at"] = Query(
-        default="priority"
-    ),
-    order: Literal["asc", "desc"] = Query(default="desc"),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=200),
-    _admin: User = Depends(require_admin),
-    db: Session = Depends(get_db),
-) -> SpecVocabularyListResponse:
+) -> Select:
     stmt = select(SpecVocabulary)
     if vocab_type and vocab_type in VALID_VOCAB_TYPES:
         stmt = stmt.where(SpecVocabulary.vocab_type == vocab_type)
@@ -1028,6 +1175,19 @@ def list_vocabularies(
             )
         )
 
+    return stmt
+
+
+@router.get("/vocabularies", response_model=SpecVocabularyListResponse)
+def list_vocabularies(
+    stmt: Select = Depends(_vocabulary_query),
+    sort: Literal["priority", "raw_pattern", "vocab_type", "updated_at"] = Query(default="priority"),
+    order: Literal["asc", "desc"] = Query(default="desc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> SpecVocabularyListResponse:
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     sort_col = {
         "priority": SpecVocabulary.priority,
@@ -1052,13 +1212,14 @@ def list_vocabularies(
 @router.get("/vocabularies/export")
 def export_vocabularies(
     request: Request,
+    stmt: Select = Depends(_vocabulary_query),
     format: Literal["xlsx", "csv"] | None = Query(default=None),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Response:
     fmt = _resolve_export_format(db, format)
     rows = db.scalars(
-        select(SpecVocabulary).order_by(SpecVocabulary.priority.desc(), SpecVocabulary.id.asc())
+        stmt.order_by(SpecVocabulary.priority.desc(), SpecVocabulary.id.asc())
     ).all()
     headers = ["vocab_type", "category", "raw_pattern", "canonical_value", "priority", "is_active"]
     data = [
@@ -1294,15 +1455,17 @@ def delete_vocabulary(
 @router.post("/vocabularies/import", response_model=MasterDataImportResult)
 def import_vocabularies(
     request: Request,
+    preview_token: str | None = None,
+    form_token: str | None = Form(None, alias="preview_token"),
+    skip_errors: bool = False,
     file: UploadFile = File(...),
     dry_run: bool = Query(default=False),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> MasterDataImportResult:
-    rows = _read_tabular_upload(file, VOCAB_HEADER_MAP)
-    existing_map = {
-        (v.vocab_type, v.raw_pattern): v for v in db.scalars(select(SpecVocabulary)).all()
-    }
+    raw, items, token = _prepare_import(db, SpecVocabulary, file, dry_run, preview_token, form_token)
+    rows = _read_tabular_upload(file, raw, VOCAB_HEADER_MAP)
+    existing_map = {(v.vocab_type, v.raw_pattern): v for v in items}
 
     created = 0
     updated = 0
@@ -1359,17 +1522,12 @@ def import_vocabularies(
 
         regex_err = _validate_alias_regex(vocab_type, raw_pattern)
         if regex_err:
-            msg = f"第 {row_num} 行：{regex_err}"
-            skipped += 1
-            errors.append(msg)
-            row_results.append(
-                ImportRowResult(row=row_num, action="error", key=row_key, message=msg)
-            )
-            continue
+            raise HTTPException(status_code=400, detail=f"第 {row_num} 行：{regex_err}")
 
         key = (vocab_type, raw_pattern)
         existing = existing_map.get(key)
         if existing is not None:
+            before = _display_fields(existing)
             effective_canonical = canonical_raw or existing.canonical_value
             if vocab_type == "alias_rule" and not effective_canonical:
                 msg = f"第 {row_num} 行：别名规则缺少规范值（{raw_pattern}）"
@@ -1390,7 +1548,8 @@ def import_vocabularies(
             existing.updated_at = utc_now()
             updated += 1
             row_results.append(
-                ImportRowResult(row=row_num, action="update", key=row_key, message="更新词条")
+                ImportRowResult(row=row_num, action="update", key=row_key, message="更新词条",
+                                field_diffs=_diffs(before, existing))
             )
         else:
             canonical = canonical_raw or None
@@ -1419,6 +1578,7 @@ def import_vocabularies(
                 ImportRowResult(row=row_num, action="create", key=row_key, message="新增词条")
             )
 
+    _check_errors(dry_run, skip_errors, errors, db)
     if dry_run:
         db.rollback()
     else:
@@ -1440,6 +1600,8 @@ def import_vocabularies(
             ) from exc
 
     return MasterDataImportResult(
+        preview_token=token,
+        error_rows=[r for r in row_results if r.action == "error"],
         created=created,
         updated=updated,
         skipped=skipped,

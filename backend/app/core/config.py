@@ -74,6 +74,7 @@ class Settings(BaseSettings):
 
     MAX_IMAGE_BYTES: int = 15 * 1024 * 1024
     EXPORT_DEFAULT_FORMAT: str = "xlsx"
+    BACKUP_INTERVAL_DAYS: int = Field(default=7, ge=1, le=365)
 
     @property
     def cors_origins_list(self) -> list[str]:

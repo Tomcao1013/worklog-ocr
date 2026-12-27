@@ -1,6 +1,5 @@
 import {
   Fragment,
-  type FocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   useEffect,
   useLayoutEffect,
@@ -11,10 +10,10 @@ import {
 import {
   AlertCircle,
   Check,
-  ChevronDown,
-  ChevronRight,
+  CalendarDays,
   Clock,
   Loader2,
+  Pin,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,19 +22,22 @@ import {
 import type {
   DailyCell,
   DateColumnHeader,
+  EmployeeSuggestion,
   FlagItem,
   OCRSnapshot,
   ProcessType,
   SubmissionImage,
   WorkRecord,
 } from '../../api/types'
-import { computePreviewAmount, isCellChanged } from '../../api/validation'
+import { computePreviewAmount, isCellChanged, summarizeQuantitiesByUnit, sumRecordAmountsExact } from '../../api/validation'
 import { EMPTY, formatMoney, formatNumber, formatPercent, formatUnitPrice } from '../../utils/format'
-import { isDialogOpen } from '../../utils/keyboard'
+import { isDialogOpen, isEditableKeyboardTarget } from '../../utils/keyboard'
 import { Badge, type BadgeTone } from '../ui/Badge'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 import { NotePopover } from './NotePopover'
+import { resolveLowConfidenceCellCol } from '../../utils/imageCacheLru'
+import { dailyTotal, EmployeeSuggestions, parsePrice, rowEvidence, WhisperCard, type WhisperKind } from './WhisperCard'
 import type { ViewScope } from './ValidationBar'
 
 export type FocusField =
@@ -44,7 +46,23 @@ export type FocusField =
   | 'product_spec'
   | 'quantity'
   | 'unit_price'
+  | 'amount'
   | 'daily_cells'
+  | `daily_cells.${number}`
+
+// ReviewAnnotation.field preserves the column index, not the array offset or OCR date.
+export function dailyColumn(field?: string | null): number | null {
+  const match = /^daily_cells\.(0|[1-9]\d*)$/.exec(field ?? '')
+  return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null
+}
+
+export function mapFieldNameToFocusField(field?: string | null, code?: string): FocusField | undefined {
+  if (code === 'ROW_SUM_MISMATCH') return 'daily_cells'
+  if (field === 'emp_label_raw') return 'staff_code'
+  if (field === 'amount' || field === 'daily_cells') return field
+  const col = dailyColumn(field)
+  return col === null ? fields.find(name => name === field) : `daily_cells.${col}`
+}
 
 export interface FocusTarget {
   recordId: number
@@ -52,16 +70,38 @@ export interface FocusTarget {
   seq: number
 }
 
+type ViewMode = 'paper' | 'grouped'
+type ImageCommand = 'zoomIn' | 'zoomOut' | 'rotate' | 'peekOrigStart' | 'peekOrigEnd' | 'prevImage' | 'nextImage'
+const imageKeys: Record<string, ImageCommand> = {
+  Equal: 'zoomIn', Minus: 'zoomOut', KeyR: 'rotate', KeyO: 'peekOrigStart', Comma: 'prevImage', Period: 'nextImage',
+  '=': 'zoomIn', '-': 'zoomOut', r: 'rotate', o: 'peekOrigStart', ',': 'prevImage', '.': 'nextImage',
+}
+const fields = ['staff_code', 'staff_name', 'product_spec', 'quantity', 'unit_price'] as const
+type BusinessField = typeof fields[number]
+type Employee = { emp_code: string; name: string; workshop?: string }
+
 export interface RecordTableProps {
+  viewMode?: ViewMode
+  onViewModeChange?: (mode: ViewMode) => void
+  onImageCommand?: (cmd: ImageCommand) => void
+  allBatchRecords?: WorkRecord[]
+  employees?: Employee[]
+  onInsertRecord?: (recordId: number, position: 'above' | 'below') => void
+  onDuplicateRecord?: (recordId: number) => void
+  pinnedRecordIds?: Set<number>
+  onPinCellIssue?: (record: WorkRecord, field: string, fieldLabel: string) => void
+  pinnedCellKeys?: ReadonlySet<string>
   mode: 'edit' | 'readonly'
+  readOnly?: boolean
   images: SubmissionImage[]
   activeImageId: number | null
   scope: ViewScope
   records: WorkRecord[]
   onlyIssues?: boolean
   focusTarget?: FocusTarget | null
+  onFocusTargetConsumed?: () => void
   selectedRecordId?: number | null
-  onRowFocus?: (recordId: number, imageId: number | null) => void
+  onRowFocus?: (recordId: number, imageId: number | null, colIndex?: number | null, autoZoom?: boolean) => void
   disabled?: boolean
   lowConfidenceThreshold?: number
   timedOutImageIds?: Set<number> | number[]
@@ -75,6 +115,37 @@ export interface RecordTableProps {
   onAddRecord?: (processType?: ProcessType) => void
   onDeleteFailedImage?: (imageId: number) => void
   onReprocessImage?: (imageId: number) => void
+  onApplyPriceCandidate?: (recordId: number, unitPrice: number) => void
+  onOpenDuplicateSubmission?: (submissionId: number) => void
+}
+
+// First Han character of each syllable in ICU pinyin order. Polyphonic names use the default reading.
+const pinyin = new Intl.Collator('zh-CN-u-co-pinyin')
+const syllables = `吖a 哎ai 安an 肮ang 凹ao 丷ba 挀bai 扳ban 邦bang 勹bao 卑bei 奔ben 伻beng 屄bi 边bian 灬biao 憋bie 汃bin 冫bing 癶bo 峬bu
+嚓ca 偲cai 参can 仓cang 撡cao 冊ce 嵾cen 曽ceng 叉cha 芆chai 辿chan 伥chang 抄chao 车che 抻chen 阷cheng 吃chi 充chong 抽chou 出chu 揣chuai 巛chuan 刅chuang 吹chui 旾chun 逴chuo 呲ci 匆cong 凑cou 粗cu 汆cuan 崔cui 邨cun 搓cuo
+咑da 呆dai 丹dan 当dang 刀dao 嘚de 扥den 灯deng 氐di 敁dian 刁diao 爹die 丁ding 丟diu 东dong 吺dou 厾du 耑duan 垖dui 吨dun 多duo 妸e 诶ei 奀en 儿er 发fa 帆fan 匚fang 飞fei 分fen 丰feng 仏fo 紑fou 夫fu
+旮ga 侅gai 甘gan 冈gang 皋gao 戈ge 给gei 根gen 刯geng 工gong 勾gou 估gu 瓜gua 乖guai 关guan 光guang 归gui 丨gun 呙guo 哈ha 咍hai 佄han 夯hang 茠hao 诃he 黒hei 拫hen 亨heng 叿hong 齁hou 乎hu 花hua 怀huai 欢huan 巟huang 灰hui 昏hun 吙huo
+丌ji 加jia 戋jian 江jiang 艽jiao 阶jie 巾jin 坕jing 冂jiong 丩jiu 凥ju 姢juan 噘jue 军jun 咔ka 开kai 刊kan 忼kang 尻kao 匼ke 肎ken 劥keng 空kong 抠kou 扝ku 夸kua 蒯kuai 宽kuan 匡kuang 亏kui 坤kun 扩kuo
+垃la 来lai 兰lan 啷lang 捞lao 仂le 勒lei 崚leng 哩li 俩lia 奁lian 良liang 撩liao 毟lie 拎lin 伶ling 溜liu 龙long 瞜lou 噜lu 娈luan 掠lve 抡lun 啰luo 吕lv 妈ma 埋mai 嫚man 牤mang 猫mao 嚒me 呅mei 椚men 擝meng 咪mi 宀mian 喵miao 乜mie 民min 名ming 谬miu 摸mo 哞mou 毪mu
+拏na 腉nai 囡nan 囔nang 孬nao 疒ne 娞nei 恁nen 妮ni 拈nian 娘niang 鸟niao 捏nie 囜nin 宁ning 妞niu 农nong 羺nou 奴nu 奻nuan 疟nve 郍nuo 女nv 喔o 讴ou 妑pa 拍pai 眅pan 乓pang 抛pao 呸pei 喷pen 匉peng 丕pi 囨pian 剽piao 氕pie 姘pin 乒ping 钋po 剖pou 仆pu
+七qi 掐qia 千qian 呛qiang 悄qiao 苆qie 亲qin 靑qing 卭qiong 丘qiu 区qu 奍quan 炔que 夋qun 呥ran 穣rang 娆rao 惹re 人ren 扔reng 日ri 戎rong 厹rou 邚ru 堧ruan 婑rui 瞤run 捼ruo
+仨sa 毢sai 三san 桒sang 掻sao 閪se 森sen 僧seng 杀sha 筛shai 山shan 伤shang 弰shao 奢she 申shen 升sheng 尸shi 収shou 书shu 刷shua 衰shuai 闩shuan 双shuang 脽shui 吮shun 说shuo 厶si 忪song 凁sou 苏su 狻suan 夊sui 孙sun 唆suo
+他ta 囼tai 坍tan 汤tang 夲tao 忑te 熥teng 剔ti 天tian 旫tiao 帖tie 厅ting 囲tong 偷tou 凸tu 湍tuan 推tui 吞tun 乇tuo 屲wa 歪wai 弯wan 尢wang 危wei 昷wen 翁weng 挝wo 乌wu
+夕xi 呷xia 仙xian 乡xiang 灱xiao 些xie 心xin 星xing 凶xiong 休xiu 吁xu 吅xuan 削xue 坃xun 丫ya 恹yan 央yang 幺yao 倻ye 一yi 囙yin 应ying 哟yo 佣yong 优you 込yu 囦yuan 曰yue 晕yun
+帀za 災zai 兂zan 匨zang 傮zao 则ze 贼zei 怎zen 増zeng 扎zha 夈zhai 枬zhan 张zhang 佋zhao 蜇zhe 贞zhen 凧zheng 之zhi 中zhong 州zhou 朱zhu 抓zhua 跩zhuai 专zhuan 妆zhuang 隹zhui 宒zhun 拙zhuo 乲zi 宗zong 邹zou 租zu 钻zuan 厜zui 尊zun 嘬zuo`.split(/\s+/).sort((a, b) => pinyin.compare(a[0], b[0]))
+
+function nameKeys(name: string) {
+  const parts = Array.from(name.toLowerCase(), char => {
+    if (!/[一-鿿]/.test(char)) return char
+    let lo = 0, hi = syllables.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (pinyin.compare(syllables[mid][0], char) <= 0) lo = mid + 1
+      else hi = mid
+    }
+    return syllables[lo - 1]?.slice(1) ?? char
+  })
+  return { full: parts.join(''), initials: parts.map(part => part[0]).join('') }
 }
 
 const PROCESS_ORDER: ProcessType[] = ['main', 'chemao', 'chengmao']
@@ -99,6 +170,7 @@ const PROCESS_META: Record<ProcessType, { label: string; shortLabel: string; bad
 
 const FLAG_LABELS: Record<string, string> = {
   PRICE_CONFLICT: '与工价库不同',
+  MULTIPLE_MAIN_PRICES: '多候选',
   ALTERED_HANDWRITING: '字迹涂改',
   ROW_SUM_MISMATCH: '日格与合计不符',
   UNKNOWN_EMP_ID: '未知工号',
@@ -106,6 +178,8 @@ const FLAG_LABELS: Record<string, string> = {
   LOW_CONFIDENCE: '低置信度',
   RATE_NOT_IN_MASTER: '工价库未匹配',
   DUPLICATE_ENTRY: '疑似重复录入',
+  DUPLICATE_SHEET_NO: '重复单据',
+  DUPLICATE_SHEET: '重复单据',
   MISSING_STAFF_CODE: '缺少工号',
   INVALID_QUANTITY: '数量异常',
   INVALID_PRICE: '单价异常',
@@ -117,10 +191,34 @@ const FLAG_LABELS: Record<string, string> = {
   SUSPICIOUS_PRICE: '可疑单价',
 }
 
+// EmployeeSuggestions displays the reason after the name and passes the name back unchanged.
+function withProcessLabels(record: WorkRecord): WorkRecord {
+  const flags = record.flags.map(flag => {
+    const list = flag.meta?.suggestions
+    if (!Array.isArray(list)) return flag
+    const suggestions = list.map((s: EmployeeSuggestion) => {
+      if (!s?.process_type || !PROCESS_ORDER.includes(s.process_type)) return s
+      const label = PROCESS_META[s.process_type].shortLabel
+      return { ...s, reason: s.reason ? `${label} · ${s.reason}` : label }
+    })
+    return { ...flag, meta: { ...flag.meta, suggestions } }
+  })
+  return { ...record, flags }
+}
+
 function hasUnresolvedIssue(record: WorkRecord): boolean {
   return (record.flags || []).some(
     (f) => !f.resolved && (f.severity === 'error' || f.severity === 'warning'),
   )
+}
+
+export function reviewCellValue(record: WorkRecord, field: string): string | undefined {
+  if (field === 'amount') return formatMoney(effectiveAmount(record))
+  const col = dailyColumn(field)
+  if (col === null) return undefined
+  const cell = record.daily_cells.find(c => c.col_index === col)
+  const value = cell?.value ?? (cell?.raw_text?.trim() || '空')
+  return cell?.is_red_ink ? `红字单价 ${value}` : String(value)
 }
 
 function effectiveAmount(record: WorkRecord): number | null {
@@ -129,22 +227,14 @@ function effectiveAmount(record: WorkRecord): number | null {
   return record.amount ?? null
 }
 
-function parseSuggestedNumber(val: unknown): number | null {
-  if (typeof val === 'number' && Number.isFinite(val)) return val
-  if (typeof val === 'string' && val.trim() !== '') {
-    const n = Number(val)
-    if (Number.isFinite(n)) return n
-  }
-  return null
-}
-
 interface StatusItem {
   label: string
   tone: BadgeTone
   flag?: FlagItem
+  kind?: WhisperKind
 }
 
-function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number) {
+function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number, manualAddition: boolean) {
   const errors: StatusItem[] = []
   const warnings: StatusItem[] = []
   const notes: StatusItem[] = []
@@ -168,11 +258,13 @@ function getRecordStatus(record: WorkRecord, lowConfidenceThreshold: number) {
     record.confidence < lowConfidenceThreshold &&
     !flags.some((flag) => flag.code === 'LOW_CONFIDENCE')
   ) {
-    warnings.push({ label: confidenceLabel, tone: 'amber' })
+    warnings.push({ label: confidenceLabel, tone: 'amber', kind: 'confidence' })
   }
   const items = [...errors, ...warnings, ...notes]
-  if (record.is_manually_edited) items.push({ label: '已改', tone: 'violet' })
-  if (record.ocr_snapshot === null) items.push({ label: '新增', tone: 'violet' })
+  if (!manualAddition) {
+    if (record.is_manually_edited) items.push({ label: '已改', tone: 'violet' })
+    if (record.ocr_snapshot === null) items.push({ label: '新增', tone: 'violet' })
+  }
   return { items, details }
 }
 
@@ -187,11 +279,10 @@ function RecordIssues({
 }) {
   if (!items.length) return null
   return (
-    <div className="space-y-1.5 border-t border-slate-200 bg-white px-4 py-2.5">
-      <h4 className="text-[11px] font-semibold text-slate-700">问题</h4>
+    <div className="space-y-1 border-t border-slate-200 bg-white px-3 py-1.5">
       {items.map(({ flag, label, tone }, index) => {
         const price = flag?.code === 'PRICE_CONFLICT' && !flag.resolved
-          ? parseSuggestedNumber(flag.suggested_value)
+          ? parsePrice(flag.suggested_value)
           : null
         const canApplyPrice = price !== null && !!onApplyPrice
         const canToggleFlag = flag?.severity === 'warning' && !!onToggleFlag
@@ -263,6 +354,19 @@ function snapshotValueText(snapshot: OCRSnapshot | null, field: keyof OCRSnapsho
   return String(v)
 }
 
+function ledgerValue(current: string, original?: string, unit?: string) {
+  return (
+    <span className="block wrap-anywhere px-0.5 py-0.5 leading-tight tabular-nums">
+      <span className={original !== undefined ? 'font-medium text-slate-900' : current === EMPTY ? 'text-slate-300' : undefined}>
+        {current}{unit && <span className="text-[11px] font-normal text-slate-400"> {unit}</span>}
+      </span>
+      {original !== undefined && (
+        <span className="block text-[11px] font-normal text-slate-400 line-through">原 {original}</span>
+      )}
+    </span>
+  )
+}
+
 interface RecordCategoryMeta {
   key: string
   productLabel: string
@@ -273,16 +377,16 @@ interface RecordCategoryMeta {
 
 interface CategoryGroup extends RecordCategoryMeta {
   records: WorkRecord[]
-  qtySum: number | null
-  amtSum: number | null
+  qtySum: string
+  amtSum: number
 }
 
 interface ProcessGroup {
   processType: ProcessType
   records: WorkRecord[]
   categories: CategoryGroup[]
-  qtySum: number | null
-  amtSum: number | null
+  qtySum: string
+  amtSum: number
 }
 
 interface FrozenCategoryBucket extends RecordCategoryMeta {
@@ -327,86 +431,69 @@ function resolveRecordCategory(
   return { key, productLabel, specDetail, unitPrice, unit }
 }
 
-function summarizeRecords(list: WorkRecord[]): { qtySum: number | null; amtSum: number | null } {
-  let qtySum = 0
-  let hasQty = false
-  let amtSum = 0
-  let hasAmt = false
-  for (const rec of list) {
-    if (rec.quantity !== null && Number.isFinite(rec.quantity)) {
-      qtySum += rec.quantity
-      hasQty = true
-    }
-    const amt = effectiveAmount(rec)
-    if (amt !== null && Number.isFinite(amt)) {
-      amtSum += amt
-      hasAmt = true
-    }
-  }
-  return {
-    qtySum: hasQty ? Number(qtySum.toFixed(4)) : null,
-    amtSum: hasAmt ? Number(amtSum.toFixed(2)) : null,
-  }
+function summarizeRecords(list: WorkRecord[]) {
+  const qtySum = summarizeQuantitiesByUnit(list)
+    .map(({ unit, total }) => `${formatNumber(total)} ${unit}`).join(' + ')
+  return { qtySum: qtySum || EMPTY, amtSum: sumRecordAmountsExact(list) }
 }
 
+const ledgerInput = 'h-7 w-full min-w-0 rounded border border-transparent px-1 text-xs tabular-nums focus:outline-none focus:ring-[1.5px] focus:ring-blue-600 disabled:text-slate-500'
+function cellTone(error = false, warning = false) {
+  if (error) return 'bg-rose-100/70 text-rose-900'
+  if (warning) return 'bg-amber-50 text-amber-950'
+  return 'bg-transparent text-slate-900'
+}
+
+const fold = 'relative after:absolute after:right-0 after:top-0 after:border-t-[6px] after:border-l-[6px] after:border-t-amber-500 after:border-l-transparent after:pointer-events-none'
+
 interface DailyCellsDrawerProps {
+  pin?: (field: FocusField, label: string) => React.ReactNode
   record: WorkRecord
   dateColumns: DateColumnHeader[]
   editable: boolean
   disabled?: boolean
   lowConfidenceThreshold: number
   onUpdateCell: (colIndex: number, value: number | null) => void
+  pulse?: { day: number }
+  onPatch?: (patch: Partial<WorkRecord>) => void
 }
 
 function DailyCellsDrawer({
+  pin,
   record,
   dateColumns,
   editable,
   disabled = false,
   lowConfidenceThreshold,
   onUpdateCell,
+  onPatch,
+  pulse,
 }: DailyCellsDrawerProps) {
-  const cellByCol = useMemo(() => {
-    const map = new Map<number, DailyCell>()
-    for (const c of record.daily_cells || []) {
-      map.set(c.col_index, c)
+  const target = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!pulse || !target.current) return
+    target.current.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      target.current.animate?.([{ boxShadow: '0 0 0 2px #d97706' }, { boxShadow: 'none' }], { duration: 900 })
     }
-    return map
-  }, [record.daily_cells])
+  }, [pulse])
+  const columns = useMemo(() => {
+    const headers = new Map(dateColumns.map(h => [h.col_index, h]))
+    const cells = new Map(record.daily_cells.map(c => [c.col_index, c]))
+    const indices = new Set([...headers.keys(), ...cells.keys()])
+    if (!indices.size) for (let i = 1; i <= 10; i++) indices.add(i)
+    // OCR 列号为 1..10；仅明确含 0 列时转换显示序号，定位仍用原索引。
+    const displayOffset = indices.has(0) ? 1 : 0
+    return [...indices].sort((a, b) => a - b).map(colIndex => ({
+      colIndex, columnNumber: colIndex + displayOffset, header: headers.get(colIndex), cell: cells.get(colIndex),
+    }))
+  }, [dateColumns, record.daily_cells])
 
-  const columns: { colIndex: number; header?: DateColumnHeader; cell?: DailyCell }[] = useMemo(() => {
-    if (dateColumns.length > 0) {
-      return dateColumns.map((h) => ({
-        colIndex: h.col_index,
-        header: h,
-        cell: cellByCol.get(h.col_index),
-      }))
-    }
-    if (record.daily_cells && record.daily_cells.length > 0) {
-      return [...record.daily_cells]
-        .sort((a, b) => a.col_index - b.col_index)
-        .map((c) => ({ colIndex: c.col_index, cell: c }))
-    }
-    return Array.from({ length: 10 }, (_, idx) => ({ colIndex: idx }))
-  }, [dateColumns, record.daily_cells, cellByCol])
-
-  const dailySum = useMemo(() => {
-    let sum = 0
-    let hasAny = false
-    for (const col of columns) {
-      const cell = col.cell
-      if (!cell || cell.is_red_ink) continue
-      if (cell.value !== null && cell.value !== undefined && Number.isFinite(cell.value)) {
-        sum += cell.value
-        hasAny = true
-      }
-    }
-    return hasAny ? Number(sum.toFixed(4)) : null
-  }, [columns])
+  const dailySum = dailyTotal(record)
 
   const rowTotal = record.quantity
   const sumMismatch =
-    dailySum !== null && rowTotal !== null && Math.abs(dailySum - rowTotal) > 1e-6
+    dailySum !== null && dailySum !== rowTotal
 
   return (
     <div className="border-t border-slate-200/80 bg-slate-50/90 px-4 py-2.5">
@@ -427,7 +514,13 @@ function DailyCellsDrawer({
               {formatNumber(rowTotal)}
             </strong>
           </span>
-          {sumMismatch && (
+          {sumMismatch && onPatch && (
+            <button type="button" disabled={disabled} className="rounded bg-blue-600 px-2 py-1 text-white"
+              onClick={() => onPatch({ quantity: dailySum, quantity_source: 'manual' })}>
+              同步日格合计 {formatNumber(dailySum)} 到行数量
+            </button>
+          )}
+          {sumMismatch && rowTotal !== null && (
             <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
               差值 {formatNumber(Number(((dailySum ?? 0) - (rowTotal ?? 0)).toFixed(4)))}
             </span>
@@ -441,15 +534,10 @@ function DailyCellsDrawer({
       </div>
 
       <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
-        {columns.map(({ colIndex, header, cell }) => {
+        {columns.map(({ colIndex, columnNumber, header, cell }) => {
           const headerText =
             header?.raw_text?.trim() ||
-            (header?.day_number !== null && header?.day_number !== undefined
-              ? `${header.day_number}日`
-              : cell?.date_header_raw?.trim() ||
-                (cell?.day_number !== null && cell?.day_number !== undefined
-                  ? `${cell.day_number}日`
-                  : `列${colIndex + 1}`))
+            (header?.day_number != null ? `${header.day_number}日` : `第 ${columnNumber} 格`)
 
           const suggestedDay = header?.suggested_day ?? null
           const isAltered = Boolean(cell?.is_altered)
@@ -462,16 +550,20 @@ function DailyCellsDrawer({
           return (
             <div
               key={colIndex}
-              className={`flex flex-col rounded-md border p-1.5 text-[11px] ${
+              ref={pulse?.day === colIndex ? target : undefined}
+              data-daily-col={colIndex}
+              tabIndex={!editable || isRedInk ? 0 : -1}
+              className={`group/cell relative flex min-w-0 flex-col rounded-md border p-1 text-[11px] focus:ring-2 focus:ring-blue-600 ${isAltered ? fold : ''} ${
                 isRedInk
-                  ? 'border-rose-200/80 bg-rose-50/40 text-slate-400'
+                  ? 'border-dashed border-rose-300 bg-rose-50 text-rose-800'
                   : isAltered
-                    ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                    ? 'border-transparent bg-white text-slate-900'
                     : isLowConf
                       ? 'border-amber-300 bg-amber-50/60 text-amber-950'
                       : 'border-slate-200 bg-white text-slate-700'
               }`}
             >
+              {pin?.(`daily_cells.${colIndex}`, `日格 ${columnNumber}（${headerText.slice(0, 40)}）`)}
               <div className="mb-1 flex items-center justify-between gap-1">
                 <span className="truncate font-medium text-slate-500 tabular-nums" title={headerText}>
                   {headerText}
@@ -503,18 +595,14 @@ function DailyCellsDrawer({
                     if (Number.isFinite(n)) onUpdateCell(colIndex, n)
                   }}
                   placeholder={EMPTY}
-                  className={`h-6 w-full rounded-md border px-1 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-1 focus:ring-blue-500 ${
-                    isAltered
-                      ? 'border-amber-300 bg-white text-amber-950'
-                      : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:bg-white'
-                  }`}
+                  className="h-6 w-full rounded border border-transparent bg-transparent px-1 text-right text-xs tabular-nums focus:outline-none focus:ring-[1.5px] focus:ring-blue-600"
                 />
               ) : (
                 <div
                   className={`flex h-6 items-center justify-end px-1 text-xs font-medium tabular-nums ${
                     cell?.value == null && !cell?.raw_text?.trim()
                       ? 'text-slate-300'
-                      : isRedInk ? 'line-through text-rose-400' : 'text-slate-800'
+                      : isRedInk ? 'text-rose-700' : 'text-slate-800'
                   }`}
                 >
                   {cell?.value !== null && cell?.value !== undefined
@@ -524,16 +612,12 @@ function DailyCellsDrawer({
               )}
 
               {isRedInk && (
-                <span
-                  className="mt-1 truncate rounded-md bg-rose-100/80 px-1 py-0.5 text-center text-[11px] font-medium text-rose-700"
-                >
-                  红字单价
-                </span>
-              )}
-              {!isRedInk && isAltered && (
-                <span className="mt-1 text-center text-[11px] font-medium text-amber-700">
-                  涂改
-                </span>
+                <button type="button" disabled={!onPatch || disabled} title="不计产量，点击标为产量"
+                  className="rounded border border-dashed border-rose-300 bg-rose-100/60 text-[10px] text-rose-800 enabled:cursor-pointer"
+                  onClick={() => onPatch?.({ daily_cells: record.daily_cells.map(c =>
+                    c.col_index === colIndex ? { ...c, is_red_ink: false } : c) })}>
+                  红字·单价<br />不计产量
+                </button>
               )}
               {!isRedInk && isLowConf && cell?.confidence != null && (
                 <span
@@ -550,14 +634,45 @@ function DailyCellsDrawer({
   )
 }
 
+function consumeFocusTarget(
+  target: FocusTarget,
+  consumedSeq: { current: number | null },
+  row: HTMLTableRowElement,
+  input: HTMLInputElement | undefined,
+  onConsumed?: () => void,
+) {
+  // Saving replaces temporary row IDs but preserves the request sequence.
+  if (consumedSeq.current === target.seq) return
+  const active = document.activeElement
+  const keepEditing = target.field === 'staff_code' && row.contains(active) && isEditableKeyboardTarget(active)
+  if (!keepEditing) {
+    const col = dailyColumn(target.field)
+    const cell = col !== null
+      ? row.nextElementSibling?.querySelector<HTMLElement>(`[data-daily-col="${col}"]`)
+      : target.field === 'amount' ? row.querySelector<HTMLElement>('[data-amount]') : null
+    const destination = cell?.querySelector<HTMLInputElement>('input:enabled') ?? cell ?? (input && !input.disabled ? input : row)
+    ;(cell ?? row).scrollIntoView({ block: 'center', inline: 'nearest' })
+    destination.focus({ preventScroll: true })
+    if (document.activeElement !== destination) return
+    if (destination === input) input.select()
+  }
+  consumedSeq.current = target.seq
+  onConsumed?.()
+}
+
 export function RecordTable({
   mode,
+  readOnly = mode === 'readonly',
+  onPinCellIssue, pinnedCellKeys,
   images,
   activeImageId,
   scope,
   records,
   onlyIssues = false,
+  viewMode, onViewModeChange, allBatchRecords, pinnedRecordIds, employees,
+  onImageCommand, onInsertRecord, onDuplicateRecord,
   focusTarget,
+  onFocusTargetConsumed,
   selectedRecordId,
   onRowFocus,
   disabled = false,
@@ -572,8 +687,18 @@ export function RecordTable({
   onDeleteRecord,
   onAddRecord,
   onDeleteFailedImage,
-  onReprocessImage,
+  onReprocessImage, onApplyPriceCandidate, onOpenDuplicateSubmission,
 }: RecordTableProps) {
+  const [card, setCard] = useState<{ id: number; kind: WhisperKind; pulse?: { day: number } } | null>(null)
+  const [localMode, setLocalMode] = useState<ViewMode>('paper')
+  const grouped = (viewMode ?? localMode) === 'grouped'
+  const [dailyId, setDailyId] = useState<number | null>(null)
+  const [lookup, setLookup] = useState<{ id: number; field: BusinessField; above: boolean } | null>(null)
+  const roster = useMemo(() => employees?.map(employee => ({ employee, ...nameKeys(employee.name) })), [employees])
+  const codes = useMemo(() => new Set(employees?.map(e => e.emp_code)), [employees])
+  const original = useRef<Partial<WorkRecord>>({})
+  const escaped = useRef(false)
+  const peek = useRef<RecordTableProps['onImageCommand']>(undefined)
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map())
   const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map())
   const pendingRowFocus = useRef<number | null>(null)
@@ -588,7 +713,41 @@ export function RecordTable({
   )
   const groupsRef = useRef<ProcessGroup[]>([])
 
-  const isEdit = mode === 'edit'
+  function changeView(next: ViewMode) {
+    setLocalMode(next)
+    onViewModeChange?.(next)
+  }
+
+  useEffect(() => {
+    function toggle(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
+          event.key.toLowerCase() !== 'v' || isDialogOpen()) return
+      if (isEditableKeyboardTarget(event.target)) return
+      event.preventDefault()
+      changeView(grouped ? 'paper' : 'grouped')
+    }
+    document.addEventListener('keydown', toggle)
+    return () => document.removeEventListener('keydown', toggle)
+  })
+
+  useEffect(() => {
+    function endPeek() {
+      peek.current?.('peekOrigEnd')
+      peek.current = undefined
+    }
+    function release(event: KeyboardEvent) {
+      if (event.code === 'KeyO' || event.key.toLowerCase() === 'o' || event.key === 'Alt') endPeek()
+    }
+    window.addEventListener('keyup', release, true)
+    window.addEventListener('blur', endPeek)
+    return () => {
+      window.removeEventListener('keyup', release, true)
+      window.removeEventListener('blur', endPeek)
+      endPeek()
+    }
+  }, [])
+
+  const tableEditable = mode === 'edit' && !readOnly
   const activeImage = images.find((i) => i.id === activeImageId) || images[0] || null
   const timedOutSet = useMemo(() => {
     if (!timedOutImageIds) return new Set<number>()
@@ -625,30 +784,22 @@ export function RecordTable({
     }
   }, [revertOpenId])
 
-  // Focus & scroll target row/cell
+  const consumedSeq = useRef<number | null>(null)
   useEffect(() => {
-    if (!focusTarget) return
-    if (focusTarget.field === 'daily_cells') {
-      setExpandedIds((prev) => {
-        if (prev.has(focusTarget.recordId)) return prev
-        const next = new Set(prev)
-        next.add(focusTarget.recordId)
-        return next
-      })
-    }
+    if (!focusTarget || consumedSeq.current === focusTarget.seq) return
     const row = rowRefs.current.get(focusTarget.recordId)
     if (!row || isDialogOpen()) return
-    row.scrollIntoView({ block: 'center', inline: 'nearest' })
-    const input = isEdit && focusTarget.field
-      ? inputRefs.current.get(`${focusTarget.recordId}:${focusTarget.field}`)
-      : null
-    if (input && !input.disabled) {
-      input.focus()
-      input.select()
-    } else {
-      row.focus({ preventScroll: true })
+    if (focusTarget.field === 'daily_cells' || dailyColumn(focusTarget.field) !== null) {
+      if (dailyId !== focusTarget.recordId) {
+        setDailyId(focusTarget.recordId)
+        return // Wait for the target cell to mount before consuming the request.
+      }
     }
-  }, [focusTarget, isEdit])
+    const input = tableEditable && focusTarget.field
+      ? inputRefs.current.get(`${focusTarget.recordId}:${focusTarget.field}`)
+      : undefined
+    consumeFocusTarget(focusTarget, consumedSeq, row, input, onFocusTargetConsumed)
+  }, [focusTarget, dailyId, tableEditable, onFocusTargetConsumed])
 
   const setInputRef = (recordId: number, field: FocusField) => (el: HTMLInputElement | null) => {
     const k = `${recordId}:${field}`
@@ -709,16 +860,39 @@ export function RecordTable({
   // Filter records if onlyIssues is enabled
   const visibleRecords = useMemo(() => {
     if (!onlyIssues) return records
-    return records.filter(hasUnresolvedIssue)
-  }, [records, onlyIssues])
+    // Finance may already have filtered records before handing them to the table.
+    if (allBatchRecords && pinnedRecordIds?.size) {
+      const visible = new Map(records.map(row => [row.id, row]))
+      const result: WorkRecord[] = []
+      for (const row of allBatchRecords) {
+        const current = visible.get(row.id)
+        const pinned = pinnedRecordIds.has(row.id) && (scope === 'all' || row.image_id === activeImage?.id)
+        if (pinned || (current && hasUnresolvedIssue(current))) result.push(current ?? row)
+        visible.delete(row.id)
+      }
+      for (const row of visible.values()) {
+        if (pinnedRecordIds.has(row.id) || hasUnresolvedIssue(row)) result.push(row)
+      }
+      return result
+    }
+    return records.filter(row => pinnedRecordIds?.has(row.id) || hasUnresolvedIssue(row))
+  }, [records, onlyIssues, pinnedRecordIds, allBatchRecords, scope, activeImage?.id])
+  const displayed = useMemo(() => summarizeRecords(visibleRecords), [visibleRecords])
+  const batch = allBatchRecords ?? (tableEditable && scope === 'all' && !onlyIssues ? records : undefined)
+  const batchTotals = useMemo(() => batch && summarizeRecords(batch), [batch])
 
   // Group records by process_type in canonical order, then cluster by category key
   const activeFrozenLayout = useMemo(() => {
-    if (!isEdit || focusedGroupKeyRecordId === null || frozenLayout === null) return null
+    if (!tableEditable || focusedGroupKeyRecordId === null || frozenLayout === null) return null
     return visibleRecords.some((r) => r.id === focusedGroupKeyRecordId) ? frozenLayout : null
-  }, [isEdit, focusedGroupKeyRecordId, frozenLayout, visibleRecords])
+  }, [tableEditable, focusedGroupKeyRecordId, frozenLayout, visibleRecords])
 
   const groups = useMemo<ProcessGroup[]>(() => {
+    if (!grouped) {
+      // Keep one stable parent even when a category or process changes.
+      const paper = { key: 'paper', productLabel: '', specDetail: '', unitPrice: null, unit: '', records: visibleRecords, ...displayed }
+      return [{ processType: 'main', records: visibleRecords, categories: [paper], ...displayed }]
+    }
     const byProcess = new Map<ProcessType, WorkRecord[]>()
     for (const p of PROCESS_ORDER) byProcess.set(p, [])
     for (const rec of visibleRecords) {
@@ -791,11 +965,11 @@ export function RecordTable({
         ...summarizeRecords(orderedRecords),
       }
     }).filter((g) => g.records.length > 0)
-  }, [visibleRecords, imageMap, activeFrozenLayout])
+  }, [visibleRecords, imageMap, activeFrozenLayout, grouped, displayed])
 
   // group.records follows the rendered category order, including frozen groups.
   const visibleOrder = useMemo(
-    () => groups.flatMap((group) => group.records.map((record) => record.id)),
+    () => groups.flatMap(group => group.records),
     [groups],
   )
 
@@ -806,28 +980,100 @@ export function RecordTable({
     pendingRowFocus.current = null
   }, [activeFrozenLayout])
 
-  const handleCellKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+  const [option, setOption] = useState(-1)
+  const query = lookup ? String(visibleRecords.find(r => r.id === lookup.id)?.[lookup.field] ?? '').trim().toLowerCase() : ''
+  const matches = query && roster ? roster.filter(({ employee, full, initials }) =>
+    employee.emp_code.toLowerCase().startsWith(query) || employee.name.toLowerCase().includes(query) ||
+    full.includes(query) || initials.startsWith(query)).slice(0, 6) : []
+
+  function selectEmployee(employee: Employee) {
+    if (!lookup) return
+    onUpdateRecord?.(lookup.id, { staff_code: employee.emp_code, staff_name: employee.name, workshop: employee.workshop ?? '' })
+    setLookup(null)
+    inputRefs.current.get(`${lookup.id}:product_spec`)?.focus()
+  }
+
+  const handleImageKey = (event: ReactKeyboardEvent<HTMLTableElement>) => {
+    if (!onImageCommand || !event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing ||
+        !(event.target instanceof HTMLInputElement)) return
+    const command = imageKeys[event.code] ?? imageKeys[event.key.toLowerCase()]
+    if (!command) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (command === 'peekOrigStart') {
+      if (peek.current || event.repeat) return
+      peek.current = onImageCommand
+    }
+    onImageCommand(command)
+  }
+
+  const handleCellKeyDown = (event: ReactKeyboardEvent<HTMLInputElement | HTMLTableRowElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.ctrlKey || event.metaKey) return
     const input = event.currentTarget
     const recordId = Number(input.dataset.recordId)
-    if (event.key === 'Escape') {
+    const field = (input.dataset.field ?? 'staff_code') as BusinessField
+    const index = visibleOrder.findIndex(row => row.id === recordId)
+    if (index < 0) return
+    const key = event.key
+    if (!event.altKey && !event.shiftKey && matches.length && lookup?.id === recordId && lookup.field === field) {
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault()
+        setOption((option + (key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length)
+        return
+      }
+      if (key === 'Enter' && matches[option]) {
+        event.preventDefault()
+        selectEmployee(matches[option].employee)
+        return
+      }
+    }
+    const previous = event.code === 'KeyK' || key.toLowerCase() === 'k'
+    const jump = event.altKey && (previous || event.code === 'KeyJ' || key.toLowerCase() === 'j')
+    const verify = event.shiftKey && key === ' '
+    if (event.altKey && !jump) return
+    if (input instanceof HTMLTableRowElement && !jump && !verify) return
+    if (key === 'Escape') {
       event.preventDefault()
+      event.stopPropagation()
+      if (event.repeat) return
+      if (!escaped.current) {
+        escaped.current = true
+        setLookup(null)
+        if (visibleOrder[index][field] !== original.current[field]) onUpdateRecord?.(recordId, original.current)
+        if (input instanceof HTMLInputElement) input.select()
+        return
+      }
       if (activeFrozenLayout) pendingRowFocus.current = recordId
       input.blur()
       rowRefs.current.get(recordId)?.focus({ preventScroll: true })
       return
     }
-    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown' && event.key !== 'Enter') return
-    event.preventDefault() // Prevent number inputs from stepping even at the first/last row.
-    const index = visibleOrder.indexOf(recordId)
-    const nextId = visibleOrder[index + (event.key === 'ArrowUp' ? -1 : 1)]
-    if (index < 0 || nextId === undefined) return
-    const target = inputRefs.current.get(`${nextId}:${input.dataset.field}`)
-    if (!target || target.disabled) return
-    target.focus({ preventScroll: true })
-    target.select()
-    target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (!jump && !verify && key !== 'Tab' && (event.shiftKey || !['ArrowUp', 'ArrowDown', 'Enter'].includes(key))) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (verify) {
+      if (event.repeat) return
+      onUpdateRecord?.(recordId, { is_verified: !visibleOrder[index].is_verified })
+    }
+    const backward = jump ? previous : key === 'ArrowUp' || (key === 'Tab' && event.shiftKey)
+    const width = fields.length
+    const size = visibleOrder.length * width
+    const start = index * width + fields.indexOf(field)
+    const stride = key === 'Tab' ? 1 : width
+    for (let delta = stride; delta <= size; delta += stride) {
+      const pos = start + (backward ? -delta : delta)
+      if (key !== 'Tab' && !jump && (pos < 0 || pos >= size)) return
+      const wrapped = (pos + size) % size
+      const row = visibleOrder[Math.floor(wrapped / width)]
+      if (jump && row.is_verified) continue
+      const target = inputRefs.current.get(`${row.id}:${fields[wrapped % width]}`)
+      if (!target || target.disabled) continue
+      target.focus({ preventScroll: true })
+      target.select()
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      return
+    }
   }
 
   useEffect(() => {
@@ -842,6 +1088,7 @@ export function RecordTable({
   }, [focusedGroupKeyRecordId, activeFrozenLayout])
 
   const handleGroupKeyFocus = (recordId: number) => {
+    if (!grouped) return
     setFocusedGroupKeyRecordId(recordId)
     setFrozenLayout((prev) => {
       if (prev !== null) return prev
@@ -863,39 +1110,13 @@ export function RecordTable({
     })
   }
 
-  const handleGroupKeyBlur = (recordId: number, e: FocusEvent<HTMLInputElement>) => {
-    const next = e.relatedTarget
-    if (next instanceof HTMLElement && next.dataset.groupKeyInput === String(recordId)) {
-      return
-    }
-    setFocusedGroupKeyRecordId((prev) => (prev === recordId ? null : prev))
-    setFrozenLayout(null)
-  }
 
-  // Grand totals across visible records
-  const grandTotals = useMemo(() => {
-    let qty = 0
-    let hasQty = false
-    let amt = 0
-    let hasAmt = false
-    for (const g of groups) {
-      if (g.qtySum !== null) {
-        qty += g.qtySum
-        hasQty = true
-      }
-      if (g.amtSum !== null) {
-        amt += g.amtSum
-        hasAmt = true
-      }
-    }
-    return {
-      count: visibleRecords.length,
-      qty: hasQty ? Number(qty.toFixed(4)) : null,
-      amt: hasAmt ? Number(amt.toFixed(2)) : null,
-    }
-  }, [groups, visibleRecords.length])
 
   const isProcessing = activeImage?.ocr_status === 'pending' || activeImage?.ocr_status === 'processing'
+  const addButtonProps = {
+    disabled: disabled || isProcessing,
+    title: isProcessing ? '该原图正在识别中，完成后再编辑' : undefined,
+  }
   const isTimedOut = isProcessing && timedOutSet.has(activeImage.id)
   if (scope === 'current' && isProcessing && !isTimedOut) {
     return (
@@ -935,7 +1156,7 @@ export function RecordTable({
             <p className="max-w-md text-xs text-slate-500">{activeImage.ocr_error}</p>
           )}
           <div className="flex items-center gap-2">
-            {onReprocessImage && activeImage.id > 0 && (
+            {tableEditable && onReprocessImage && activeImage.id > 0 && (
               <Button
                 size="sm"
                 variant="primary"
@@ -947,7 +1168,7 @@ export function RecordTable({
                 重新识别
               </Button>
             )}
-            {isEdit && onDeleteFailedImage && activeImage.id > 0 && (
+            {tableEditable && onDeleteFailedImage && activeImage.id > 0 && (
               <Button
                 size="sm"
                 variant={isTimedOut ? 'outline' : 'danger'}
@@ -964,6 +1185,7 @@ export function RecordTable({
         <Modal
           open={deleteFailedImageTarget?.id === activeImage.id}
           onClose={() => setDeleteFailedImageTarget(null)}
+          intent="danger"
           title="确认删除图片"
           maxWidthClass="max-w-sm"
           footer={
@@ -994,32 +1216,39 @@ export function RecordTable({
 
   return (
     <div className="flex flex-1 min-h-0 flex-col bg-white">
-      <div className="flex-1 overflow-auto scroll-pt-[calc(var(--thead-h)+40px)]">
+      <div className="m-1 inline-flex self-start rounded-full bg-slate-100 p-0.5 text-xs">
+        {(['paper', 'grouped'] as const).map(option => (
+          <button key={option} type="button" aria-pressed={grouped === (option === 'grouped')}
+            className="rounded-full px-3 py-1 text-slate-600 aria-pressed:bg-white aria-pressed:font-semibold aria-pressed:text-slate-900"
+            onClick={() => changeView(option)}>{option === 'paper' ? '纸面顺序' : '分类小计 (V)'}</button>
+        ))}
+      </div>
+      <div className="flex-1 overflow-auto scroll-pl-[188px] scroll-pt-[calc(var(--thead-h)+40px)]">
         {visibleRecords.length === 0 ? (
           <div className="flex h-48 flex-col items-center justify-center gap-2 text-slate-400">
             <p className="text-sm">
               {onlyIssues ? '没有待处理的问题' : '还没有计件明细'}
             </p>
-            {isEdit && !onlyIssues && onAddRecord && (
-              <Button size="xs" variant="outline" onClick={() => onAddRecord('main')}>
+            {tableEditable && !onlyIssues && onAddRecord && (
+              <Button size="xs" variant="outline" {...addButtonProps} onClick={() => onAddRecord('main')}>
                 <Plus className="h-3.5 w-3.5" />
                 新增一条明细
               </Button>
             )}
           </div>
         ) : (
-          <table className="w-full min-w-[760px] table-fixed border-collapse text-left text-xs">
+          <table onKeyDownCapture={handleImageKey} className="w-full min-w-[640px] table-fixed border-collapse text-left text-xs">
             <thead ref={observeTableHead} className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
               <tr>
-                <th className="w-7 px-1 py-2 text-center" aria-label="展开明细">▸</th>
-                <th className="w-10 px-1 py-2 text-center">#</th>
-                <th className="w-[68px] px-1.5 py-2">工号</th>
-                <th className="w-[76px] px-1.5 py-2">姓名/车间</th>
+                <th className="sticky left-0 z-10 w-[28px] bg-slate-50 px-1 py-2 text-center" aria-label="展开明细">▸</th>
+                <th className="sticky left-[28px] z-10 w-[32px] bg-slate-50 px-1 py-2 text-center">#</th>
+                <th className="sticky left-[60px] z-10 w-[60px] bg-slate-50 px-1 py-2">工号</th>
+                <th className="sticky left-[120px] z-10 w-[68px] bg-slate-50 px-1 py-2">姓名/车间</th>
                 <th className="px-1 py-2">品名/工序</th>
-                <th className="w-[84px] px-1 py-2 text-right">数量</th>
-                <th className="w-[72px] px-1 py-2 text-right">单价</th>
-                <th className="w-[84px] px-1 py-2 text-right">金额</th>
-                <th className="w-[120px] px-1 py-2">状态</th>
+                <th className="w-[70px] px-1 py-2 text-right">数量</th>
+                <th className="w-[62px] px-1 py-2 text-right">单价</th>
+                <th className="w-[74px] px-1 py-2 text-right">金额</th>
+                <th className="w-[64px] px-1 py-2">状态</th>
                 <th className="w-7 px-1 py-2 text-center" aria-label="已核对">✓</th>
                 <th className="w-20 px-1 py-2 text-center">操作</th>
               </tr>
@@ -1032,8 +1261,7 @@ export function RecordTable({
                 const singleCat = group.categories.length === 1 ? group.categories[0] : null
                 return (
                   <Fragment key={group.processType}>
-                    {/* Group Header */}
-                    <tr
+                    {grouped && <tr
                       className="sticky z-[5] border-y border-slate-200/80 bg-slate-50"
                       style={{ top: 'var(--thead-h)' }}
                     >
@@ -1049,9 +1277,10 @@ export function RecordTable({
                               共 {formatNumber(group.records.length)} 条
                             </span>
                           </div>
-                          {isEdit && onAddRecord && (
+                          {tableEditable && onAddRecord && (
                             <button
                               type="button"
+                              {...addButtonProps}
                               onClick={() => onAddRecord(group.processType)}
                               className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-50 cursor-pointer"
                             >
@@ -1061,31 +1290,101 @@ export function RecordTable({
                           )}
                         </div>
                       </td>
-                    </tr>
+                    </tr>}
 
                     {/* Group Rows clustered by category */}
                     {group.categories.map((cat) => (
                       <Fragment key={cat.key}>
                         {cat.records.map((rec) => {
                           const flags = rec.flags || []
-                          const { items, details } = getRecordStatus(rec, lowConfidenceThreshold)
-                          const firstItem = items[0]
+                          const manualAddition = !tableEditable && rec.ocr_snapshot === null
+                          const { items, details } = getRecordStatus(rec, lowConfidenceThreshold, manualAddition)
+                          const dailyOpen = dailyId === rec.id
+                          const unknown = !!employees && !!rec.staff_code.trim() && !codes.has(rec.staff_code.trim())
+                          const suggestions = tableEditable && lookup?.id === rec.id && matches.length > 0 && (
+                            <div className={`absolute left-0 w-52 rounded border border-slate-200 bg-white p-1 shadow-lg ${lookup.above ? 'bottom-full' : 'top-full'}`}>
+                              {matches.map(({ employee }, i) => (
+                                <button type="button" key={employee.emp_code} tabIndex={-1}
+                                  onMouseDown={e => e.preventDefault()} onClick={() => selectEmployee(employee)}
+                                  className={`block w-full truncate rounded px-2 py-1 text-left hover:bg-slate-100 ${option === i ? 'bg-blue-50' : ''}`}>
+                                  {employee.emp_code} · {employee.name} {employee.workshop}
+                                </button>
+                              ))}
+                            </div>
+                          )
                           const isExpanded = expandedIds.has(rec.id)
                           const isFocused = (selectedRecordId ?? focusTarget?.recordId) === rec.id
                           const amt = effectiveAmount(rec)
                           const rowImage = rec.image_id !== null ? imageMap.get(rec.image_id) : undefined
+                          const isEdit = tableEditable &&
+                            rowImage?.ocr_status !== 'pending' && rowImage?.ocr_status !== 'processing'
                           const imageIndex = rec.image_id !== null ? imageIndexes.get(rec.image_id) : undefined
                           const dateColumns = (rowImage ?? activeImage)?.date_columns || []
 
-                          const rowBg = isFocused
-                            ? 'bg-blue-50/60'
-                            : firstItem?.tone === 'rose'
-                              ? 'bg-rose-50/40'
-                              : firstItem?.tone === 'amber'
-                                ? 'bg-amber-50/30'
-                                : 'hover:bg-slate-50/70'
+                          const evidence = rowEvidence(rec, rowImage)
+                          const openCard = card?.id === rec.id ? card : null
+                          const showCard = (kind: WhisperKind) => {
+                            const day = kind === 'confidence' ? resolveLowConfidenceCellCol(rec) : null
+                            if (kind === 'confidence') {
+                              if (day != null) setDailyId(rec.id)
+                              onRowFocus?.(rec.id, rec.image_id, day, true)
+                            }
+                            setCard({ id: rec.id, kind, pulse: day != null ? { day } : undefined })
+                          }
+                          const priceHint = evidence.reds.length > 1 || (evidence.arbitration?.candidates?.length ?? 0) > 1
+                            ? '多候选' : ['master_rate', 'process_inferred'].includes(evidence.source ?? '') ? '推断'
+                              : evidence.reds.length || evidence.candidates.length ? '单价证据' : null
+                          const hints = new Map<WhisperKind, string>()
+                          if (priceHint && (!hasUnresolvedIssue(rec) || isExpanded)) hints.set('price', priceHint)
+                          if (rec.quantity_source === 'daily_sum_fallback') hints.set('quantity', '日格求和')
+                          if (evidence.duplicates.length) hints.set('duplicate', '重复单据')
+                          const statuses = [...items, ...details]
+                          for (const item of statuses) {
+                            const code = item.flag?.code
+                            if (code === 'LOW_CONFIDENCE') item.kind = 'confidence'
+                            else if (code === 'ROW_SUM_MISMATCH' || (code === 'MISSING_ROW_TOTAL' && hints.has('quantity'))) item.kind = 'quantity'
+                            else if ((code === 'DUPLICATE_SHEET_NO' || code === 'DUPLICATE_SHEET') && evidence.duplicates.length) item.kind = 'duplicate'
+                            else if (item.flag?.field === 'unit_price' || item.flag?.field === 'main_unit_price' || code === 'PRICE_CONFLICT') item.kind = 'price'
+                            if (item.kind) hints.set(item.kind, item.label)
+                          }
+                          // Keep one entry point in the ledger; secondary evidence belongs in the drawer.
+                          for (const [kind, label] of hints) {
+                            if (!statuses.some(item => item.kind === kind)) statuses.push({ kind, label, tone: 'slate' })
+                          }
+                          const firstItem = statuses[0]
+                          if (firstItem?.kind) hints.delete(firstItem.kind)
+                          const statusTitle = `${isExpanded ? '收起问题' : '展开问题'}：${statuses.map(item => item.label).join('、')}`
+                          const shortLabel = firstItem?.kind === 'confidence' ? '低置信'
+                            : firstItem?.flag?.code === 'RATE_NOT_IN_MASTER' ? '未匹配'
+                            : firstItem?.flag?.code === 'PRICE_CONFLICT' ? '价差'
+                            : firstItem?.flag?.code === 'ROW_SUM_MISMATCH' ? '量不符'
+                            : firstItem?.flag?.code === 'DUPLICATE_ENTRY' ? '疑似重复'
+                            : firstItem?.label
+                          const applyPrice = isEdit && !disabled && (onApplyPriceCandidate || onUpdateRecord)
+                            ? (price: number) => {
+                                if (onApplyPriceCandidate) onApplyPriceCandidate(rec.id, price)
+                                else onUpdateRecord?.(rec.id, { unit_price: price })
+                                setCard(null)
+                              } : undefined
 
-                          const staffCodeErr = hasFieldError(flags, ['staff_code'])
+                          const pin = (field: FocusField, label: string) => {
+                            if (!readOnly || !onPinCellIssue) return null
+                            const pinned = pinnedCellKeys?.has(`${rec.id}:${field}`)
+                            return <button type="button" aria-pressed={!!pinned} aria-label={`标注${label}`} title={pinned ? `取消标注${label}` : `标注${label}`}
+                              className={`absolute right-0 top-0 z-10 cursor-pointer rounded p-0.5 focus-visible:opacity-100 group-hover/cell:opacity-100 group-focus-within/cell:opacity-100 ${pinned ? 'bg-rose-50 text-rose-600' : 'bg-white text-slate-500 opacity-0 hover:text-rose-600'}`}
+                              onClick={e => { e.stopPropagation(); onPinCellIssue(rec, field, label) }}>
+                              <Pin size={12} />
+                            </button>
+                          }
+                          const rowBg = isFocused
+                            ? 'bg-blue-50'
+                            : firstItem?.tone === 'rose'
+                              ? 'bg-rose-50'
+                              : firstItem?.tone === 'amber'
+                                ? 'bg-amber-50'
+                                : 'bg-white hover:bg-slate-50'
+
+                          const staffCodeErr = unknown || hasFieldError(flags, ['staff_code'])
                           const staffCodeWarn = hasFieldWarning(flags, ['staff_code'])
                           const qtyErr = hasFieldError(flags, ['quantity'])
                           const qtyWarn = hasFieldWarning(flags, ['quantity'])
@@ -1097,6 +1396,9 @@ export function RecordTable({
                           const specChanged = isCellChanged(rec, 'product_spec')
                           const qtyChanged = isCellChanged(rec, 'quantity')
                           const priceChanged = isCellChanged(rec, 'unit_price')
+                          const originalAmount = !tableEditable && rec.ocr_snapshot && (qtyChanged || priceChanged)
+                            ? computePreviewAmount(rec.ocr_snapshot.quantity, rec.ocr_snapshot.unit_price)
+                            : amt
 
                           return (
                             <Fragment key={rec.id}>
@@ -1108,42 +1410,69 @@ export function RecordTable({
                                 tabIndex={-1}
                                 data-record-id={rec.id}
                                 aria-selected={isFocused}
-                                onFocusCapture={() => onRowFocus?.(rec.id, rec.image_id)}
+                                onFocusCapture={event => {
+                                  // Programmatic issue focus must not clear the selected spotlight cell.
+                                  if (focusTarget?.recordId !== rec.id || consumedSeq.current === focusTarget.seq) {
+                                    onRowFocus?.(rec.id, rec.image_id)
+                                  }
+                                  const input = event.target
+                                  if (!(input instanceof HTMLInputElement) || !input.dataset.field) return
+                                  const field = input.dataset.field as BusinessField
+                                  original.current = field === 'quantity'
+                                    ? { quantity: rec.quantity, quantity_source: rec.quantity_source }
+                                    : { [field]: rec[field] }
+                                  escaped.current = false
+                                  setOption(-1)
+                                  if (employees && (field === 'staff_code' || field === 'staff_name')) {
+                                    const bottom = input.closest('table')?.parentElement?.getBoundingClientRect().bottom ?? window.innerHeight
+                                    setLookup({ id: rec.id, field, above: bottom - input.getBoundingClientRect().bottom < 160 })
+                                  }
+                                }}
+                                onBlurCapture={event => {
+                                  setLookup(null)
+                                  if (focusedGroupKeyRecordId !== rec.id || event.currentTarget.contains(event.relatedTarget)) return
+                                  setFocusedGroupKeyRecordId(null)
+                                  setFrozenLayout(null)
+                                }}
+                                onInputCapture={event => {
+                                  escaped.current = false
+                                  setOption(-1)
+                                  const input = event.target
+                                  if (!lookup && employees && input instanceof HTMLInputElement) {
+                                    const field = input.dataset.field
+                                    if (field === 'staff_code' || field === 'staff_name') setLookup({ id: rec.id, field, above: false })
+                                  }
+                                }}
                                 onKeyDown={(event) => {
-                                  if (event.key !== ' ' || event.target !== event.currentTarget) return
-                                  if (!isEdit || disabled || event.nativeEvent.isComposing) return
-                                  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+                                  if (event.target !== event.currentTarget || !isEdit || disabled || event.nativeEvent.isComposing) return
+                                  if (event.altKey || event.shiftKey) return handleCellKeyDown(event)
+                                  if (event.key !== ' ' || event.ctrlKey || event.metaKey) return
                                   event.preventDefault()
                                   if (!event.repeat) {
                                     onUpdateRecord?.(rec.id, { is_verified: !rec.is_verified })
                                   }
                                 }}
-                                className={`align-top transition-colors ${rowBg}`}
+                                className={`h-9 align-middle transition-colors ${rowBg}`}
                               >
-                                {/* Expand issues and daily cells */}
-                                <td className="px-0.5 py-2 text-center">
+                                <td className={`sticky left-0 z-[1] bg-inherit px-0.5 text-center ${(tableEditable ? rec.is_manually_edited : manualAddition) ? 'shadow-[inset_2px_0_0_#818cf8]' : ''}`}>
                                   <button
                                     type="button"
-                                    onClick={() => toggleExpand(rec.id)}
-                                    aria-expanded={isExpanded}
-                                    title={isExpanded ? '收起明细' : '展开问题与日明细'}
+                                    onClick={() => setDailyId(dailyOpen ? null : rec.id)}
+                                    aria-expanded={dailyOpen}
+                                    title={dailyOpen ? '收起日明细' : '展开日明细'}
                                     className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                                      isExpanded
+                                      dailyOpen
                                         ? 'bg-blue-100 text-blue-700'
                                         : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
                                     }`}
                                   >
-                                    {isExpanded ? (
-                                      <ChevronDown className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <ChevronRight className="h-3.5 w-3.5" />
-                                    )}
+                                    <CalendarDays className="h-3.5 w-3.5" />
                                   </button>
                                 </td>
 
                                 {/* # */}
-                                <td className="px-0.5 py-2.5 text-center text-slate-400 tabular-nums">
-                                  <div className="flex flex-col items-center gap-0.5">
+                                <td className="sticky left-[28px] z-[1] bg-inherit px-0.5 text-center text-slate-500 tabular-nums">
+                                  <div className="flex flex-col items-center leading-3">
                                     <span>{formatNumber(rec.row_index + 1)}</span>
                                     {scope === 'all' && rowImage && imageIndex !== undefined && (
                                       <button
@@ -1162,18 +1491,22 @@ export function RecordTable({
                                 </td>
 
                                 {/* 工号 staff_code */}
-                                <td className="px-1 py-2">
+                                <td className="group/cell sticky left-[60px] z-[1] bg-inherit px-1 focus-within:z-20">
+                                  {pin('staff_code', '工号')}
+                                  {lookup?.field === 'staff_code' && suggestions}
                                   {isEdit ? (
                                     <input
                                       ref={setInputRef(rec.id, 'staff_code')}
                                       data-field="staff_code"
                                       data-record-id={rec.id}
                                       aria-label="工号"
+                                      aria-invalid={staffCodeErr}
+                                      autoComplete="off"
                                       onKeyDown={handleCellKeyDown}
                                       type="text"
                                       disabled={disabled}
                                       value={rec.staff_code || ''}
-                                      title={
+                                      title={unknown ? '未知工号' :
                                         codeChanged
                                           ? `原值：${snapshotValueText(rec.ocr_snapshot, 'staff_code')}`
                                           : rec.staff_code || undefined
@@ -1182,36 +1515,19 @@ export function RecordTable({
                                         onUpdateRecord?.(rec.id, { staff_code: e.target.value })
                                       }
                                       placeholder="工号"
-                                      className={`h-7 w-full rounded-md border px-1 text-xs font-medium font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 disabled:bg-slate-100 disabled:text-slate-400 ${
-                                        staffCodeErr
-                                          ? 'border-rose-400 bg-rose-50 text-rose-900'
-                                          : staffCodeWarn
-                                            ? 'border-amber-400 bg-amber-50/70 text-amber-950'
-                                            : codeChanged
-                                              ? 'border-violet-300 ring-1 ring-violet-300 bg-violet-50/70 text-violet-950 focus:border-violet-500'
-                                              : 'border-slate-200 bg-white text-slate-900 focus:border-blue-500'
-                                      }`}
+                                      className={`${ledgerInput} font-mono ${cellTone(staffCodeErr, staffCodeWarn)}`}
                                     />
                                   ) : (
-                                    <span
-                                      title={
-                                        codeChanged
-                                          ? `原值：${snapshotValueText(rec.ocr_snapshot, 'staff_code')}`
-                                          : rec.staff_code || undefined
-                                      }
-                                      className={`inline-block max-w-full wrap-anywhere rounded-md px-1 py-0.5 font-medium font-mono tabular-nums ${
-                                        !rec.staff_code ? 'text-slate-300' : codeChanged
-                                          ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-200'
-                                          : 'text-slate-900'
-                                      }`}
-                                    >
-                                      {rec.staff_code || EMPTY}
+                                    <span className="font-mono">
+                                      {ledgerValue(rec.staff_code || EMPTY, codeChanged ? snapshotValueText(rec.ocr_snapshot, 'staff_code') : undefined)}
                                     </span>
                                   )}
                                 </td>
 
                                 {/* 姓名/车间 staff_name + workshop */}
-                                <td className="px-1 py-2">
+                                <td className="group/cell sticky left-[120px] z-[1] bg-inherit px-1 focus-within:z-20">
+                                  {pin('staff_name', '姓名')}
+                                  {lookup?.field === 'staff_name' && suggestions}
                                   {isEdit ? (
                                     <div className="space-y-0.5">
                                       <input
@@ -1219,6 +1535,7 @@ export function RecordTable({
                                         data-field="staff_name"
                                         data-record-id={rec.id}
                                         aria-label="姓名"
+                                        autoComplete="off"
                                         onKeyDown={handleCellKeyDown}
                                         type="text"
                                         disabled={disabled}
@@ -1226,51 +1543,45 @@ export function RecordTable({
                                         title={
                                           nameChanged
                                             ? `原值：${snapshotValueText(rec.ocr_snapshot, 'staff_name')}`
-                                            : undefined
+                                            : rec.workshop || undefined
                                         }
                                         onChange={(e) =>
                                           onUpdateRecord?.(rec.id, { staff_name: e.target.value })
                                         }
                                         placeholder="姓名(选填)"
-                                        className={`h-7 w-full rounded-md border px-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 disabled:bg-slate-100 disabled:text-slate-400 ${
-                                          nameChanged
-                                            ? 'border-violet-300 ring-1 ring-violet-300 bg-violet-50/70 text-violet-950 focus:border-violet-500'
-                                            : 'border-slate-200 bg-white text-slate-800 focus:border-blue-500'
-                                        }`}
+                                        className={`${ledgerInput} ${cellTone()}`}
                                       />
-                                      {rec.workshop && (
-                                        <div className="truncate px-1 text-[11px] text-slate-400">
-                                          {rec.workshop}
-                                        </div>
-                                      )}
                                     </div>
                                   ) : (
-                                    <div className="space-y-0.5">
-                                      <span
-                                        title={
-                                          nameChanged
-                                            ? `原值：${snapshotValueText(rec.ocr_snapshot, 'staff_name')}`
-                                            : undefined
-                                        }
-                                        className={`inline-block max-w-full wrap-anywhere rounded-md px-1 py-0.5 ${
-                                          !rec.staff_name ? 'text-slate-300' : nameChanged
-                                            ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-200'
-                                            : 'text-slate-800'
-                                        }`}
-                                      >
-                                        {rec.staff_name || EMPTY}
-                                      </span>
-                                      {rec.workshop && (
-                                        <div className="truncate px-1 text-[11px] text-slate-400">
-                                          {rec.workshop}
-                                        </div>
-                                      )}
-                                    </div>
+                                    <span title={rec.workshop || undefined}>
+                                      {ledgerValue(rec.staff_name || EMPTY, nameChanged ? snapshotValueText(rec.ocr_snapshot, 'staff_name') : undefined)}
+                                    </span>
                                   )}
                                 </td>
 
                                 {/* 品名/工序 product_spec */}
-                                <td className="px-1 py-2">
+                                <td className="group/cell relative px-1">
+                                  {pin('product_spec', '品名/工序')}
+                                  <div className="flex items-center gap-0.5">
+                                  {isEdit && onUpdateRecord ? (
+                                    <select aria-label="工序和行操作" disabled={disabled} value={rec.process_type}
+                                      className="w-9 shrink-0 cursor-pointer appearance-none rounded bg-transparent text-center text-[11px] text-slate-600 hover:bg-slate-100 focus:ring-blue-600"
+                                      title={`${PROCESS_META[rec.process_type].shortLabel} · 切换工序或操作行`}
+                                      onChange={e => {
+                                        const action = e.target.value
+                                        if (action === 'above' || action === 'below') onInsertRecord?.(rec.id, action)
+                                        else if (action === 'duplicate') onDuplicateRecord?.(rec.id)
+                                        else onUpdateRecord(rec.id, {
+                                          process_type: action as ProcessType,
+                                          section: action === 'main' ? 'upper_main' : 'bottom_process',
+                                        })
+                                      }}>
+                                      {PROCESS_ORDER.map(p => <option key={p} value={p}>{PROCESS_META[p].shortLabel}</option>)}
+                                      {onInsertRecord && <option value="above">上方插行</option>}
+                                      {onInsertRecord && <option value="below">下方插行</option>}
+                                      {onDuplicateRecord && <option value="duplicate">复制本行</option>}
+                                    </select>
+                                  ) : !grouped && <span className="shrink-0 text-[11px] text-slate-500">{PROCESS_META[rec.process_type].shortLabel}</span>}
                                   {isEdit ? (
                                     <input
                                       ref={setInputRef(rec.id, 'product_spec')}
@@ -1278,7 +1589,6 @@ export function RecordTable({
                                       data-record-id={rec.id}
                                       aria-label="品名/规格"
                                       onKeyDown={handleCellKeyDown}
-                                      data-group-key-input={rec.id}
                                       type="text"
                                       disabled={disabled}
                                       value={rec.product_spec || ''}
@@ -1288,37 +1598,21 @@ export function RecordTable({
                                           : undefined
                                       }
                                       onFocus={() => handleGroupKeyFocus(rec.id)}
-                                      onBlur={(e) => handleGroupKeyBlur(rec.id, e)}
                                       onChange={(e) =>
                                         onUpdateRecord?.(rec.id, { product_spec: e.target.value })
                                       }
                                       placeholder="品名/规格"
-                                      className={`h-7 w-full rounded-md border px-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 disabled:bg-slate-100 disabled:text-slate-400 ${
-                                        specChanged
-                                          ? 'border-violet-300 ring-1 ring-violet-300 bg-violet-50/70 text-violet-950 focus:border-violet-500'
-                                          : 'border-slate-200 bg-white text-slate-800 focus:border-blue-500'
-                                      }`}
+                                      className={`${ledgerInput} ${cellTone()}`}
                                     />
                                   ) : (
-                                    <span
-                                      title={
-                                        specChanged
-                                          ? `原值：${snapshotValueText(rec.ocr_snapshot, 'product_spec')}`
-                                          : undefined
-                                      }
-                                      className={`inline-block max-w-full wrap-anywhere rounded-md px-1 py-0.5 ${
-                                        !rec.product_spec ? 'text-slate-300' : specChanged
-                                          ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-200'
-                                          : 'text-slate-700'
-                                      }`}
-                                    >
-                                      {rec.product_spec || EMPTY}
-                                    </span>
+                                    ledgerValue(rec.product_spec || EMPTY, specChanged ? snapshotValueText(rec.ocr_snapshot, 'product_spec') : undefined)
                                   )}
+                                  </div>
                                 </td>
 
                                 {/* 数量 quantity + unit */}
-                                <td className="px-1 py-2 text-right">
+                                <td className={`group/cell relative px-1 text-right ${rec.is_altered ? fold : ''}`}>
+                                  {pin('quantity', '数量')}
                                   {isEdit ? (
                                     <div className="flex items-center justify-end gap-1">
                                       <input
@@ -1351,45 +1645,24 @@ export function RecordTable({
                                           }
                                         }}
                                         placeholder="0"
-                                        className={`h-7 w-full min-w-0 rounded-md border px-1 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 disabled:bg-slate-100 disabled:text-slate-400 ${
-                                          qtyErr
-                                            ? 'border-rose-400 bg-rose-50 text-rose-900'
-                                            : qtyWarn
-                                              ? 'border-amber-400 bg-amber-50/70 text-amber-950'
-                                              : qtyChanged
-                                                ? 'border-violet-300 ring-1 ring-violet-300 bg-violet-50/70 text-violet-950 focus:border-violet-500'
-                                                : 'border-slate-200 bg-white text-slate-900 focus:border-blue-500'
-                                        }`}
+                                        className={`${ledgerInput} text-right ${cellTone(qtyErr, qtyWarn)}`}
                                       />
                                       <span className="shrink-0 text-[11px] text-slate-400">
                                         {rec.unit || '条'}
                                       </span>
                                     </div>
                                   ) : (
-                                    <span
-                                      title={
-                                        qtyChanged
-                                          ? `原值：${snapshotValueText(rec.ocr_snapshot, 'quantity')}`
-                                          : undefined
-                                      }
-                                      className={`inline-block max-w-full wrap-anywhere rounded-md px-0.5 py-0.5 font-medium tabular-nums ${
-                                        rec.quantity === null ? 'text-slate-300' : qtyChanged
-                                          ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-200'
-                                          : 'text-slate-900'
-                                      }`}
-                                    >
-                                      {formatNumber(rec.quantity)}{' '}
-                                      {rec.quantity !== null && (
-                                        <span className="text-[11px] font-normal text-slate-400">
-                                          {rec.unit || '条'}
-                                        </span>
-                                      )}
-                                    </span>
+                                    ledgerValue(
+                                      formatNumber(rec.quantity),
+                                      qtyChanged ? snapshotValueText(rec.ocr_snapshot, 'quantity') : undefined,
+                                      rec.quantity === null ? undefined : rec.unit || '条',
+                                    )
                                   )}
                                 </td>
 
                                 {/* 单价 unit_price */}
-                                <td className="px-1 py-2 text-right">
+                                <td className="group/cell relative px-1 text-right">
+                                  {pin('unit_price', '单价')}
                                   {isEdit ? (
                                     <input
                                       ref={setInputRef(rec.id, 'unit_price')}
@@ -1397,7 +1670,6 @@ export function RecordTable({
                                       data-record-id={rec.id}
                                       aria-label="单价"
                                       onKeyDown={handleCellKeyDown}
-                                      data-group-key-input={rec.id}
                                       type="number"
                                       step="any"
                                       disabled={disabled}
@@ -1408,7 +1680,6 @@ export function RecordTable({
                                           : undefined
                                       }
                                       onFocus={() => handleGroupKeyFocus(rec.id)}
-                                      onBlur={(e) => handleGroupKeyBlur(rec.id, e)}
                                       onChange={(e) => {
                                         const raw = e.target.value.trim()
                                         if (raw === '') {
@@ -1421,55 +1692,41 @@ export function RecordTable({
                                         }
                                       }}
                                       placeholder="0.00"
-                                      className={`h-7 w-full min-w-0 rounded-md border px-1 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 disabled:bg-slate-100 disabled:text-slate-400 ${
-                                        priceErr
-                                          ? 'border-rose-400 bg-rose-50 text-rose-900'
-                                          : priceWarn
-                                            ? 'border-amber-400 bg-amber-50/70 text-amber-950'
-                                            : priceChanged
-                                              ? 'border-violet-300 ring-1 ring-violet-300 bg-violet-50/70 text-violet-950 focus:border-violet-500'
-                                              : 'border-slate-200 bg-white text-slate-900 focus:border-blue-500'
-                                      }`}
+                                      className={`${ledgerInput} text-right ${cellTone(priceErr, priceWarn)}`}
                                     />
                                   ) : (
-                                    <span
-                                      title={
-                                        priceChanged
-                                          ? `原值：${snapshotValueText(rec.ocr_snapshot, 'unit_price')}`
-                                          : undefined
-                                      }
-                                      className={`inline-block max-w-full wrap-anywhere rounded-md px-0.5 py-0.5 font-medium tabular-nums ${
-                                        rec.unit_price === null ? 'text-slate-300' : priceChanged
-                                          ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-200'
-                                          : 'text-slate-900'
-                                      }`}
-                                    >
-                                      {formatUnitPrice(rec.unit_price)}
-                                    </span>
+                                    ledgerValue(formatUnitPrice(rec.unit_price), priceChanged ? snapshotValueText(rec.ocr_snapshot, 'unit_price') : undefined)
                                   )}
                                 </td>
 
                                 {/* 金额 amount */}
-                                <td className={`wrap-anywhere px-1 py-2.5 text-right font-semibold tabular-nums ${amt === null ? 'text-slate-300' : 'text-slate-900'}`}>
-                                  {formatMoney(amt)}
+                                <td data-amount="" tabIndex={-1} className={`group/cell relative wrap-anywhere px-1 text-right font-semibold tabular-nums focus:ring-2 focus:ring-inset focus:ring-blue-600 ${amt === null ? 'text-slate-300' : 'text-slate-900'}`}>
+                                  {pin('amount', '金额')}
+                                  {originalAmount === amt ? formatMoney(amt) : ledgerValue(formatMoney(amt), formatMoney(originalAmount))}
                                 </td>
 
                                 {/* Most severe issue first, with all details in the drawer. */}
-                                <td className="px-1 py-2.5">
+                                <td className="px-0.5">
+                                  {manualAddition && <Badge tone="violet" size="xs">手增</Badge>}
                                   {firstItem && (
                                     <button
                                       type="button"
-                                      onClick={() => toggleExpand(rec.id)}
+                                      onClick={() => {
+                                        if (!isExpanded || !firstItem.kind || openCard?.kind === firstItem.kind) toggleExpand(rec.id)
+                                        if (firstItem.kind && openCard?.kind !== firstItem.kind) showCard(firstItem.kind)
+                                        else setCard(null)
+                                      }}
                                       aria-expanded={isExpanded}
-                                      title={isExpanded ? '收起明细' : '展开问题与日明细'}
-                                      className="flex max-w-full cursor-pointer items-center gap-1 rounded-md"
+                                      title={statusTitle}
+                                      aria-label={statusTitle}
+                                      className="flex w-full cursor-pointer items-center gap-0.5 rounded-md whitespace-nowrap focus-visible:ring-2 focus-visible:ring-blue-600"
                                     >
-                                      <Badge tone={firstItem.tone} size="xs" className="min-w-0">
-                                        <span className="truncate">{firstItem.label}</span>
+                                      <Badge tone={firstItem.tone} size="xs" className="min-w-0 px-0.5!">
+                                        <span className="truncate">{shortLabel}</span>
                                       </Badge>
-                                      {items.length > 1 && (
-                                        <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
-                                          +{formatNumber(items.length - 1)}
+                                      {statuses.length > 1 && (
+                                        <span className="shrink-0 text-[11px] text-slate-600 tabular-nums">
+                                          +{formatNumber(statuses.length - 1)}
                                         </span>
                                       )}
                                     </button>
@@ -1477,7 +1734,7 @@ export function RecordTable({
                                 </td>
 
                                 {/* ✓ is_verified */}
-                                <td className="px-1 py-2.5 text-center">
+                                <td className="px-1 text-center">
                                   {isEdit ? (
                                     <button
                                       type="button"
@@ -1509,12 +1766,13 @@ export function RecordTable({
                                 </td>
 
                                 {/* 操作: Note, Revert, Delete */}
-                                <td className="px-1 py-2 text-center">
+                                <td className="px-1 text-center">
                                   <div className="relative flex items-center justify-center gap-0.5">
                                     <NotePopover
                                       value={rec.note}
                                       editable={isEdit}
-                                      onChange={(next) => onUpdateRecord?.(rec.id, { note: next })}
+                                      disabled={disabled}
+                                      onSave={(next) => onUpdateRecord?.(rec.id, { note: next })}
                                     />
 
                                     {isEdit && rec.ocr_snapshot && rec.is_manually_edited && onRevertRecord && (
@@ -1580,26 +1838,59 @@ export function RecordTable({
                                 </td>
                               </tr>
 
-                              {isExpanded && (
+                              {(isExpanded || dailyOpen || openCard) && (
                                 <tr
-                                onFocusCapture={() => onRowFocus?.(rec.id, rec.image_id)}
+                                onFocusCapture={event => {
+                                  const col = event.target.closest<HTMLElement>('[data-daily-col]')?.dataset.dailyCol
+                                  onRowFocus?.(rec.id, rec.image_id, col == null ? null : Number(col))
+                                }}
                                 onKeyDown={(event) => {
                                   if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                                    setCard(null)
                                     rowRefs.current.get(rec.id)?.focus()
                                   }
                                 }}
                               >
                                   <td colSpan={11} className="p-0">
-                                    <RecordIssues
+                                    {isExpanded && <RecordIssues
                                       items={[...items, ...details]}
                                       onToggleFlag={isEdit && !disabled
                                         ? (code) => handleToggleFlag(rec, code)
                                         : undefined}
-                                      onApplyPrice={isEdit && !disabled
-                                        ? (price) => onUpdateRecord?.(rec.id, { unit_price: price })
-                                        : undefined}
-                                    />
-                                    <DailyCellsDrawer
+                                      onApplyPrice={applyPrice}
+                                    />}
+                                    {isExpanded && hints.size > 0 && (
+                                      <div className="flex flex-wrap gap-1 px-3 py-1">
+                                        {[...hints].map(([kind, label]) => (
+                                          <button key={kind} type="button" aria-expanded={openCard?.kind === kind}
+                                            className="cursor-pointer rounded bg-slate-100 px-1 text-[11px] text-slate-600 hover:text-blue-700 focus-visible:ring-2 focus-visible:ring-blue-600"
+                                            onClick={() => openCard?.kind === kind ? setCard(null) : showCard(kind)}>{label}</button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {(isExpanded || openCard) && <EmployeeSuggestions record={withProcessLabels(rec)}
+                                      onApply={isEdit && !disabled && onUpdateRecord ? s => onUpdateRecord(rec.id, {
+                                        staff_code: s.emp_code, staff_name: s.name, workshop: s.workshop ?? rec.workshop,
+                                        ...(s.process_type && PROCESS_ORDER.includes(s.process_type) && {
+                                          process_type: s.process_type,
+                                          section: s.process_type === 'main' ? 'upper_main' : 'bottom_process',
+                                        }),
+                                      }) : undefined}
+                                    />}
+                                    {openCard && <WhisperCard kind={openCard.kind} record={rec} evidence={evidence} imageIndex={imageIndex}
+                                      onLocate={() => showCard('confidence')} onClose={() => setCard(null)}
+                                      onOpenDuplicateSubmission={onOpenDuplicateSubmission} onPrice={applyPrice}
+                                      onQuantity={isEdit && !disabled && onUpdateRecord ? quantity => {
+                                        if (quantity === rec.quantity && flags.some(f => f.code === 'ROW_SUM_MISMATCH' && !f.resolved)) {
+                                          handleToggleFlag(rec, 'ROW_SUM_MISMATCH')
+                                        } else onUpdateRecord(rec.id, { quantity, quantity_source: 'manual' })
+                                        setCard(null)
+                                      } : undefined}
+                                    />}
+                                    {dailyOpen && <DailyCellsDrawer
+                                      pin={pin}
+                                      pulse={openCard?.pulse}
+                                      onPatch={isEdit && onUpdateRecord ? patch => onUpdateRecord(rec.id, patch) : undefined}
                                       record={rec}
                                       dateColumns={dateColumns}
                                       editable={isEdit}
@@ -1608,7 +1899,7 @@ export function RecordTable({
                                       onUpdateCell={(colIndex, val) =>
                                         handleUpdateCell(rec, colIndex, val)
                                       }
-                                    />
+                                    />}
                                   </td>
                                 </tr>
                               )}
@@ -1629,16 +1920,7 @@ export function RecordTable({
                               <span className="ml-1 text-slate-500">（{formatNumber(cat.records.length)} 条）</span>
                             </td>
                             <td className="wrap-anywhere px-1 py-1.5 text-right tabular-nums text-slate-900">
-                              {cat.qtySum !== null ? (
-                                <>
-                                  {formatNumber(cat.qtySum)}{' '}
-                                  <span className="text-[11px] font-normal text-slate-400">
-                                    {cat.unit || '条'}
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="text-slate-300">{EMPTY}</span>
-                              )}
+                              {cat.qtySum}
                             </td>
                             <td className={`wrap-anywhere px-1 py-1.5 text-right tabular-nums ${cat.unitPrice === null ? 'text-slate-300' : 'text-slate-700'}`}>
                               {formatUnitPrice(cat.unitPrice)}
@@ -1652,8 +1934,7 @@ export function RecordTable({
                       </Fragment>
                     ))}
 
-                    {/* Group Subtotal Row */}
-                    <tr className="border-t border-slate-200/80 bg-slate-50/70 text-[11px] font-semibold text-slate-700">
+                    {grouped && <tr className="border-t border-slate-200/80 bg-slate-50/70 text-[11px] font-semibold text-slate-700">
                       <td colSpan={5} className="wrap-anywhere px-3 py-1.5 text-right text-slate-500">
                         {singleCat ? (
                           <>
@@ -1678,21 +1959,7 @@ export function RecordTable({
                         )}
                       </td>
                       <td className="wrap-anywhere px-1 py-1.5 text-right tabular-nums text-slate-900">
-                        {group.qtySum !== null ? (
-                          <>
-                            {formatNumber(group.qtySum)}
-                            {singleCat && (
-                              <>
-                                {' '}
-                                <span className="text-[11px] font-normal text-slate-400">
-                                  {singleCat.unit || '条'}
-                                </span>
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-slate-300">{EMPTY}</span>
-                        )}
+                        {group.qtySum}
                       </td>
                       <td className={`wrap-anywhere px-1 py-1.5 text-right tabular-nums ${singleCat?.unitPrice == null ? 'text-slate-300' : 'text-slate-700'}`}>
                         {singleCat ? formatUnitPrice(singleCat.unitPrice) : null}
@@ -1701,7 +1968,7 @@ export function RecordTable({
                         {formatMoney(group.amtSum)}
                       </td>
                       <td colSpan={3} />
-                    </tr>
+                    </tr>}
                   </Fragment>
                 )
               })}
@@ -1713,7 +1980,7 @@ export function RecordTable({
       {/* Bottom footer: Add record & grand totals */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
         <div className="flex items-center gap-2">
-          {isEdit && onAddRecord && (
+          {tableEditable && onAddRecord && (
             <>
               <select
                 value={newProcessType}
@@ -1727,7 +1994,7 @@ export function RecordTable({
               <Button
                 size="xs"
                 variant="outline"
-                disabled={disabled}
+                {...addButtonProps}
                 onClick={() => onAddRecord(newProcessType)}
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -1737,22 +2004,13 @@ export function RecordTable({
           )}
         </div>
 
-        <div className="flex items-center gap-4 text-slate-600 tabular-nums">
-          <span>
-            共 <strong className="font-semibold text-slate-900">{formatNumber(grandTotals.count)}</strong> 条
-          </span>
-          <span>
-            总数量{' '}
-            <strong className={`font-semibold ${grandTotals.qty === null ? 'text-slate-300' : 'text-slate-900'}`}>
-              {formatNumber(grandTotals.qty)}
-            </strong>
-          </span>
-          <span>
-            总金额{' '}
-            <strong className={`font-semibold ${grandTotals.amt === null ? 'text-slate-300' : 'text-blue-700'}`}>
-              {formatMoney(grandTotals.amt)}
-            </strong>
-          </span>
+        <div className="flex flex-1 justify-between gap-3 text-slate-600 tabular-nums">
+          <div>当前显示（{visibleRecords.length} 条）：<strong>{formatMoney(displayed.amtSum)}</strong>
+            <div>{displayed.qtySum}</div>
+          </div>
+          <div className="text-right">整批总额：<strong>{formatMoney(batchTotals?.amtSum)}</strong>
+            <div>{batchTotals?.qtySum ?? EMPTY}</div>
+          </div>
         </div>
       </div>
 
@@ -1760,6 +2018,7 @@ export function RecordTable({
       <Modal
         open={deleteRecordTarget !== null}
         onClose={() => setDeleteRecordTarget(null)}
+        intent="danger"
         title="确认删除明细行"
         maxWidthClass="max-w-sm"
         footer={

@@ -1,8 +1,23 @@
 import type { SettingsItemOut, SettingsUpdateRequest, SettingUpdateItem } from '../api/types'
 
 export interface SettingDraftState {
+  resaveUrl?: boolean
   values: Record<string, unknown>
   cleared: Record<string, boolean>
+}
+
+function parseSettingNumber(raw: unknown, type: 'int' | 'float'): number | null {
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null
+  if (type === 'int') {
+    const rawText = typeof raw === 'number' ? String(raw) : raw
+    if (!/^-?\d+$/.test(rawText)) return null
+    const value = Number(rawText)
+    return Number.isSafeInteger(value) ? value : null
+  }
+  const text = String(raw).trim()
+  if (!text) return null
+  const value = Number(text)
+  return Number.isFinite(value) ? value : null
 }
 
 export function validateSettingField(item: SettingsItemOut, rawValue: unknown, clear = false): string | null {
@@ -18,12 +33,9 @@ export function validateSettingField(item: SettingsItemOut, rawValue: unknown, c
   }
 
   if (item.value_type === 'int' || item.value_type === 'float') {
-    const num = typeof rawValue === 'number' ? rawValue : Number(String(rawValue ?? '').trim())
-    if (String(rawValue ?? '').trim() === '' || Number.isNaN(num)) {
-      return `${item.label}必须为有效数字`
-    }
-    if (item.value_type === 'int' && !Number.isInteger(num)) {
-      return `${item.label}必须为整数`
+    const num = parseSettingNumber(rawValue, item.value_type)
+    if (num === null) {
+      return item.value_type === 'int' ? `${item.label}必须为整数` : `${item.label}必须为有效数字`
     }
     if (item.constraints.min !== undefined && num < item.constraints.min) {
       return `${item.label}不能小于 ${item.constraints.min}`
@@ -70,18 +82,18 @@ export function buildSettingsUpdatePayload(
       continue
     }
 
+    if (rawDraft === undefined) continue
     let nextValue: unknown = rawDraft
-    if (item.value_type === 'int') {
-      nextValue = parseInt(String(rawDraft ?? ''), 10)
-    } else if (item.value_type === 'float') {
-      nextValue = parseFloat(String(rawDraft ?? ''))
+    if (item.value_type === 'int' || item.value_type === 'float') {
+      nextValue = parseSettingNumber(rawDraft, item.value_type)
+      if (nextValue === null) continue
     } else if (item.value_type === 'bool') {
       nextValue = Boolean(rawDraft)
     } else {
       nextValue = String(rawDraft ?? '').trim()
     }
 
-    if (nextValue !== item.value) {
+    if (nextValue !== item.value || (item.key === 'ocr.api_base_url' && item.needs_url_resave && draft.resaveUrl)) {
       updates.push({
         key: item.key,
         value: nextValue,
@@ -90,5 +102,10 @@ export function buildSettingsUpdatePayload(
     }
   }
 
+  if (updates.some(item => item.key === 'ocr.api_key' && !item.clear)
+    && !updates.some(item => item.key === 'ocr.api_base_url')) {
+    const url = originalItems.find(item => item.key === 'ocr.api_base_url')
+    if (url) updates.push({ key: url.key, value: url.value, version: url.version })
+  }
   return { items: updates }
 }

@@ -1,16 +1,28 @@
 import json
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any, Required
 
-from pydantic import ValidationError
-from sqlalchemy import func, select
+from pydantic import (
+    BeforeValidator,
+    Field,
+    FiniteFloat,
+    OnErrorOmit,
+    TypeAdapter,
+    ValidationError,
+)
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session
+from typing_extensions import TypedDict
 
 from app.core.config import Settings
 from app.models import (
+    AppSetting,
     AuditLog,
+    Employee,
+    PieceRate,
+    SpecVocabulary,
     Submission,
     SubmissionImage,
     SubmissionReviewEvent,
@@ -29,12 +41,26 @@ from app.schemas import (
     ValidationSummary,
     WorkRecordOut,
 )
-from app.services.settings_service import EffectiveConfig, SettingsService
+from app.services.ocr.schema import RedInkCandidate, _soft_parse_bbox_norm
+from app.services.ocr.vision_api import _extract_json_payload
+from app.services.reconcile.arithmetic_checks import compute_amount
+from app.services.reconcile.engine import _price_evidence
+from app.services.reconcile.price_arbiter import (
+    arbitrate_main_price,
+    filter_price_candidates,
+)
+from app.services.settings_service import (
+    EffectiveConfig,
+    SettingsService,
+    sanitize_urls_in_text,
+    sanitize_urls_in_value,
+)
 from app.services.validation import (
     evaluate_submission_with_db,
     parse_json_dict,
     parse_json_list,
     parse_ocr_snapshot,
+    resolve_duplicate_references,
 )
 
 
@@ -44,23 +70,178 @@ def _dec_to_float(value: Decimal | float | None) -> float | None:
     return float(value)
 
 
-def _extract_ocr_error(img: SubmissionImage) -> str | None:
-    if img.ocr_status != "failed" or not img.ocr_raw_json:
+_Confidence = Annotated[float, Field(ge=0, le=1)]
+
+
+class _CellConfidence(TypedDict):
+    col_index: int
+    confidence: _Confidence
+
+
+class _RowConfidence(TypedDict, total=False):
+    row_seq: Required[int]
+    row_total: OnErrorOmit[_Confidence]
+    daily_cells: OnErrorOmit[list[OnErrorOmit[_CellConfidence]]]
+
+
+class _RecordConfidence(TypedDict, total=False):
+    min_day_index: OnErrorOmit[int]
+    min_day_confidence: OnErrorOmit[_Confidence]
+    row_total: OnErrorOmit[_Confidence]
+    overall: OnErrorOmit[_Confidence]
+
+
+class _PriceCandidate(RedInkCandidate):
+    applicable: bool | None = None
+    exclude_reason: str | None = None
+
+
+class _PriceArbitration(TypedDict, total=False):
+    applicable_candidates: OnErrorOmit[list[OnErrorOmit[_PriceCandidate]]]
+    selected: OnErrorOmit[str | FiniteFloat]
+    selected_text: OnErrorOmit[str]
+    candidates: OnErrorOmit[list[OnErrorOmit[FiniteFloat]]]
+
+
+_BBox = Annotated[list[int], BeforeValidator(_soft_parse_bbox_norm)]
+_ColumnKey = Annotated[str, Field(pattern=r"^(?:[1-9]|10)$")]
+
+
+class _Evidence(TypedDict, total=False):
+    bbox_norm: OnErrorOmit[_BBox]
+    bbox_image_rev: OnErrorOmit[Annotated[int, Field(gt=0)]]
+    cell_bboxes: OnErrorOmit[Annotated[dict[OnErrorOmit[_ColumnKey], OnErrorOmit[_BBox]], Field(min_length=1)]]
+    document_confidence: OnErrorOmit[_Confidence]
+    red_ink_candidates: OnErrorOmit[list[OnErrorOmit[_PriceCandidate]]]
+    price_source: OnErrorOmit[str]
+    price_arbitration: OnErrorOmit[_PriceArbitration]
+    bottom_total_altered: OnErrorOmit[bool]
+    confidence_breakdown: OnErrorOmit[_RecordConfidence | list[OnErrorOmit[_RowConfidence]]]
+    auto_rotated_cw: OnErrorOmit[int]
+    quantity_source: OnErrorOmit[str]
+    section: OnErrorOmit[str]
+    block_index: OnErrorOmit[int]
+    raw_label: OnErrorOmit[str]
+
+
+_EVIDENCE = TypeAdapter(_Evidence)
+
+
+def _evidence_fields(data: dict[str, Any]) -> dict[str, Any]:
+    clean = _EVIDENCE.validate_python(data, strict=True)
+    result = _EVIDENCE.dump_python(clean, mode="json", exclude_none=True, exclude_unset=True)
+    for candidate in result.get("red_ink_candidates", []):
+        if candidate.get("applicable"):
+            candidate["exclude_reason"] = None
+    arbitration = result.get("price_arbitration", {})
+    if "applicable_candidates" in arbitration:
+        arbitration["applicable_candidates"] = [
+            {**c, "exclude_reason": None} for c in arbitration["applicable_candidates"]
+            if c.get("applicable") and (c.get("numeric_value") or 0) > 0 and c["zone"] != "spec_or_other"
+        ]
+    return result
+
+
+def dump_ocr_evidence(result: Any, *, bbox_image_rev: int | None = None) -> str | None:
+    evidence = getattr(result, "ocr_evidence", None)
+    if evidence and bbox_image_rev is not None:
+        evidence = {**evidence, "bbox_image_rev": bbox_image_rev}
+    return json.dumps(_evidence_fields(evidence), ensure_ascii=False) if evidence else None
+
+
+def _image_evidence(img: SubmissionImage, meta: dict[str, Any]) -> dict[str, Any] | None:
+    if img.ocr_evidence_json is not None:
+        return _evidence_fields(parse_json_dict(img.ocr_evidence_json) or {}) or None
+    if img.ocr_status in ("pending", "processing"):
         return None
-    try:
-        raw = json.loads(img.ocr_raw_json)
-        if isinstance(raw, dict) and raw.get("error"):
-            return str(raw["error"])
-    except json.JSONDecodeError:
-        return img.ocr_raw_json[:200]
-    return None
+    # Mock stores the sheet directly; Vision stores the provider's chat response.
+    raw = meta.get("raw", meta)
+    sheet = raw if isinstance(raw, dict) else {}
+    if "choices" in sheet:
+        try:
+            content = sheet["choices"][0]["message"]["content"]
+            sheet = _extract_json_payload(content) if isinstance(content, str) else {}
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+            sheet = {}
+    evidence = {**_evidence_fields(sheet), **_evidence_fields(meta)}
+    header = sheet.get("header")
+    total = header.get("upper_grand_total") if isinstance(header, dict) else None
+    if isinstance(total, dict) and isinstance(total.get("is_altered"), bool):
+        evidence.setdefault("bottom_total_altered", total["is_altered"])
+
+    rows = sheet.get("rows")
+    if isinstance(rows, list) and "confidence_breakdown" not in evidence:
+        breakdown = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cells = row.get("daily_cells")
+            daily = [
+                {"col_index": cell.get("col_index"), "confidence": cell["confidence"]}
+                for cell in (cells if isinstance(cells, list) else [])
+                if isinstance(cell, dict) and not cell.get("is_red_ink")
+                and cell.get("confidence") is not None
+            ]
+            total = row.get("row_total")
+            confidence = total.get("confidence") if isinstance(total, dict) else None
+            if daily or confidence is not None:
+                breakdown.append({
+                    "row_seq": row.get("row_seq"),
+                    "row_total": confidence,
+                    "daily_cells": daily,
+                })
+        if breakdown:
+            evidence.update(_evidence_fields({"confidence_breakdown": breakdown}))
+
+    # Only replay red-ink selection with the original threshold, never today's rate library.
+    candidates = evidence.get("red_ink_candidates")
+    if isinstance(candidates, list) and candidates:
+        config = parse_json_dict(img.config_snapshot_json) or {}
+        limit = config.get("reconcile.max_reasonable_price")
+        if isinstance(limit, (float, int)):
+            parsed = [RedInkCandidate.model_validate(item) for item in candidates]
+            valid, _ = filter_price_candidates(parsed, limit)
+            price, flags = arbitrate_main_price(valid, None, [])
+            replay = _price_evidence(price, flags, parsed, {id(c) for c, _ in valid})
+            evidence["red_ink_candidates"] = replay["red_ink_candidates"]
+            if price is not None:
+                evidence.setdefault("price_source", "red_ink")
+            arbitration = evidence.setdefault("price_arbitration", {})
+            for key, value in replay["price_arbitration"].items():
+                arbitration.setdefault(key, value)
+    return evidence or None
+
+
+def ocr_original_amounts(submission: Submission) -> dict[int, Decimal]:
+    amounts = {img.id: img.ocr_original_amount for img in submission.images
+               if img.ocr_original_amount is not None}
+    # 旧图只能从仍存的快照还原，不能与已持久化的基线重复累计。
+    legacy = {img.id for img in submission.images if img.ocr_original_amount is None}
+    if legacy:
+        for rec in submission.records:
+            if rec.image_id not in legacy:
+                continue
+            snap = parse_ocr_snapshot(rec.ocr_snapshot_json)
+            if snap is not None:
+                amount = compute_amount(snap.get("quantity"), snap.get("unit_price"))
+                amounts[rec.image_id] = amounts.get(rec.image_id, Decimal("0.00")) + (amount or 0)
+    return amounts
 
 
 def serialize_image(
     img: SubmissionImage,
+    original_amount: Decimal | None,
     sheet_meta: dict[str, Any] | None = None,
 ) -> SubmissionImageOut:
     meta = sheet_meta or {}
+    raw = (parse_json_dict(img.ocr_raw_json)
+           if img.ocr_evidence_json is None or img.ocr_status in ("failed", "manual") else None)
+    error = None
+    if img.ocr_status in ("failed", "manual") and img.ocr_raw_json:
+        if raw is None:
+            error = sanitize_urls_in_text(img.ocr_raw_json)[:200]
+        elif raw.get("error"):
+            error = sanitize_urls_in_text(str(raw["error"]))
     preprocess_meta = parse_json_dict(img.preprocess_meta_json)
     extra_specs = [
         item for item in parse_json_list(img.extra_spec_json) if isinstance(item, dict)
@@ -85,6 +266,10 @@ def serialize_image(
             if isinstance(f, dict)
         ]
     flags = [FlagItemOut(**f) for f in raw_flags if isinstance(f, dict)]
+    for flag in flags:
+        if flag.code == "OCR_FAILED":
+            flag.message = sanitize_urls_in_text(flag.message)
+            flag.meta = sanitize_urls_in_value(flag.meta)
 
     triage_status = meta.get("triage_status") or img.triage_status or "yellow"
     process_totals = meta.get("process_totals") or {}
@@ -98,7 +283,12 @@ def serialize_image(
         prompt_version=img.prompt_version,
         ocr_status=img.ocr_status,  # type: ignore[arg-type]
         created_at=img.created_at,
-        ocr_error=_extract_ocr_error(img),
+        ocr_error=error,
+        ocr_generation=img.ocr_generation,
+        ocr_original_amount=str(original_amount) if original_amount is not None else None,
+        ocr_started_at=img.ocr_started_at,
+        image_rev=img.image_rev,
+        ocr_evidence=_image_evidence(img, raw or {}),
         preprocess_meta=preprocess_meta,
         sheet_no=img.sheet_no,
         form_title=img.form_title,
@@ -120,8 +310,21 @@ def serialize_image(
 def serialize_record(
     rec: WorkRecord,
     live_flags: list[dict[str, Any]] | None = None,
+    image_evidence: dict[str, Any] | None = None,
 ) -> WorkRecordOut:
     snap_dict = parse_ocr_snapshot(rec.ocr_snapshot_json)
+    if rec.ocr_evidence_json is not None:
+        evidence = _evidence_fields(parse_json_dict(rec.ocr_evidence_json) or {})
+    else:
+        evidence = _evidence_fields(snap_dict or {})
+        if image_evidence and snap_dict:
+            for key in ("document_confidence", "bottom_total_altered"):
+                if key in image_evidence:
+                    evidence.setdefault(key, image_evidence[key])
+            if rec.process_type == "main":
+                for key in ("red_ink_candidates", "price_source", "price_arbitration"):
+                    if key in image_evidence:
+                        evidence.setdefault(key, image_evidence[key])
     snap: OCRSnapshot | None = None
     if snap_dict is not None:
         snap = OCRSnapshot(
@@ -192,6 +395,7 @@ def serialize_record(
         is_verified=rec.is_verified,
         is_manually_edited=rec.is_manually_edited,
         ocr_snapshot=snap,
+        ocr_evidence=evidence or None,
         daily_cells=daily_cells,
         note=rec.note,
         created_at=rec.created_at,
@@ -258,7 +462,7 @@ def _build_persisted_validation_for_approved(
             sev = f.get("severity")
             code = f.get("code")
             resolved = bool(sev == "warning" and code in resolved_sheet_codes)
-            out_sheet_flags.append({**f, "resolved": resolved})
+            out_sheet_flags.append({**sanitize_urls_in_value(f), "resolved": resolved})
             if sev == "error":
                 error_count += 1
             elif sev == "warning":
@@ -293,7 +497,7 @@ def _build_persisted_validation_for_approved(
             sev = f.get("severity")
             code = f.get("code")
             resolved = bool(sev == "warning" and code in resolved_rec_codes)
-            out_rec_flags.append({**f, "resolved": resolved})
+            out_rec_flags.append({**sanitize_urls_in_value(f), "resolved": resolved})
             if sev == "error":
                 error_count += 1
             elif sev == "warning":
@@ -353,18 +557,56 @@ def _load_review_events(db: Session, submission_id: int) -> list[ReviewEventOut]
     return events
 
 
+def submission_export_stats_subquery(submission_ids: list[int] | None = None):
+    # 旧审计只有批次开关，无法确认通过的强制导出不作正式发薪依据。
+    diff = case((func.json_valid(AuditLog.diff_json), AuditLog.diff_json), else_="{}")
+    formal = func.coalesce(
+        func.json_extract(diff, "$.submission_status") == "approved",
+        func.json_extract(diff, "$.include_non_approved") == 0,
+        True,
+    )
+    stmt = select(
+        AuditLog.resource_id,
+        func.max(AuditLog.created_at).label("last_exported_at"),
+        func.max(AuditLog.created_at).filter(formal).label("last_formal_at"),
+    ).where(
+        AuditLog.resource_type == "submission",
+        (AuditLog.action == "export") | AuditLog.action.startswith("export."),
+        AuditLog.resource_id.is_not(None),
+    )
+    if submission_ids is not None:
+        stmt = stmt.where(AuditLog.resource_id.in_([str(i) for i in submission_ids]))
+    return stmt.group_by(AuditLog.resource_id).subquery()
+
+
+_EXPORTS = submission_export_stats_subquery()
+_LAST_FORMAL = _EXPORTS.c.last_formal_at
+EXPORT_DUE = (Submission.status == "approved") & or_(
+    _LAST_FORMAL.is_(None),
+    Submission.reviewed_at.is_not(None) & (_LAST_FORMAL < Submission.reviewed_at),
+    Submission.export_stale.is_(True),
+)
+REEXPORT_DUE = EXPORT_DUE & _LAST_FORMAL.is_not(None)
+
+
+def with_export_stats(stmt):
+    return stmt.outerjoin_from(Submission, _EXPORTS, _EXPORTS.c.resource_id == cast(Submission.id, String))
+
+
+def compute_today_business_summary(db: Session, business_date: date) -> dict[str, int]:
+    stmt = select(
+        func.count().filter(Submission.status == "draft").label("today_drafts"),
+        func.count().filter(Submission.status == "pending_review").label("today_pending"),
+        func.count().filter(EXPORT_DUE).label("today_unexported"),
+    ).where(Submission.work_date == business_date)
+    return dict(db.execute(with_export_stats(stmt)).mappings().one())
+
+
 def load_exported_at_map(db: Session, submission_ids: list[int]) -> dict[int, datetime]:
     if not submission_ids:
         return {}
-
-    rows = db.execute(
-        select(AuditLog.resource_id, func.max(AuditLog.created_at))
-        .where(
-            AuditLog.action == "export.submission",
-            AuditLog.resource_id.in_([str(i) for i in submission_ids]),
-        )
-        .group_by(AuditLog.resource_id)
-    )
+    exports = submission_export_stats_subquery(submission_ids)
+    rows = db.execute(select(exports.c.resource_id, exports.c.last_exported_at))
     return {int(resource_id): exported_at for resource_id, exported_at in rows}
 
 
@@ -372,20 +614,39 @@ def serialize_submission_detail(
     db: Session,
     submission: Submission,
     config: EffectiveConfig | Settings | None = None,
+    *, finance_id: int | None = None,
 ) -> SubmissionDetail:
     eff = _resolve_config(db, config)
+    notice = None
     if submission.status == "approved":
         validation, image_meta_map = _build_persisted_validation_for_approved(submission, eff)
+        resolve_duplicate_references(db, validation["sheet_issues"], finance_id)
     else:
-        validation, image_meta_map = evaluate_submission_with_db(db, submission, config=eff)
+        validation, image_meta_map = evaluate_submission_with_db(db, submission, config=eff, finance_id=finance_id)
+        changed = [select(model.id).where(model.updated_at > submission.updated_at).exists()
+                   for model in (Employee, PieceRate, SpecVocabulary)]
+        changed.append(select(AppSetting.key).where(
+            AppSetting.updated_at > submission.updated_at,
+            AppSetting.key.in_(("validation.ocr_low_confidence_threshold",
+                                "validation.workload_high_warning_threshold",
+                                "reconcile.max_reasonable_price", "reconcile.price_tolerance",
+                                "reconcile.qty_tolerance")),
+        ).exists())
+        if db.scalar(select(or_(*changed))):
+            notice = "主数据或校验规则在您上次保存后已更新，当前校验结果已按最新规则重算"
 
     images = list(submission.images)
+    original_amounts = ocr_original_amounts(submission)
     records = list(submission.records)
     record_issues = validation.get("record_issues", {})
     review_events = _load_review_events(db, submission.id)
     exported_at = load_exported_at_map(db, [submission.id]).get(submission.id)
 
+    image_outputs = [serialize_image(img, original_amounts.get(img.id), image_meta_map.get(img.id))
+                     for img in images]
+    evidence_by_image = {img.id: img.ocr_evidence for img in image_outputs}
     return SubmissionDetail(
+        rule_change_notice=notice,
         id=submission.id,
         submission_no=submission.submission_no,
         uploader_id=submission.uploader_id,
@@ -401,11 +662,13 @@ def serialize_submission_detail(
         submitted_at=submission.submitted_at,
         reviewed_at=submission.reviewed_at,
         exported_at=exported_at,
+        export_stale=submission.export_stale,
         created_at=submission.created_at,
         updated_at=submission.updated_at,
-        images=[serialize_image(img, image_meta_map.get(img.id)) for img in images],
+        images=image_outputs,
         records=[
-            serialize_record(rec, record_issues.get(str(rec.id), [])) for rec in records
+            serialize_record(rec, record_issues.get(str(rec.id), []), evidence_by_image.get(rec.image_id))
+            for rec in records
         ],
         review_events=review_events,
         validation=ValidationSummary(**validation),

@@ -1,6 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
+echo 正在检查服务，启动后将显示访问网址和识别模式。
 set "WORKLOG_SERVER_ROOT=%~dp0"
 set "UV_PYTHON=3.12"
 (

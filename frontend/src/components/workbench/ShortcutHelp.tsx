@@ -1,22 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Keyboard } from 'lucide-react'
-import { isDialogOpen, isEditableKeyboardTarget } from '../../utils/keyboard'
+import { formatShortcutKeys, isDialogOpen, isEditableKeyboardTarget, useShortcuts } from '../../utils/keyboard'
 
-const SHORTCUTS = [
-  ['↑ ↓', '上下移动'],
-  ['Enter', '下一行'],
-  ['Esc', '退出编辑'],
-  ['Alt + ↓ / ↑', '下一处 / 上一处问题'],
-  ['Space', '切换已核对（选中行时）'],
-  ['Ctrl/⌘ + Z', '撤销', 'history'],
-  ['Ctrl/⌘ + Shift + Z', '重做', 'history'],
-  ['+ / -', '缩放原图'],
-  ['R', '旋转'],
-  ['0', '适应窗口'],
-  ['← →', '切换图片'],
-]
-
-export function ShortcutHelp({ showHistory = true }: { showHistory?: boolean }) {
+export function ShortcutHelp(_props: { showHistory?: boolean }) {
+  const shortcuts = useShortcuts()
   const [open, setOpen] = useState(false)
   const wrapperRef = useRef<HTMLDivElement>(null)
   const panelId = useId()
@@ -66,17 +53,15 @@ export function ShortcutHelp({ showHistory = true }: { showHistory?: boolean }) 
         >
           <h2 className="mb-2 font-semibold text-slate-900">快捷键</h2>
           <dl className="space-y-1.5">
-            {SHORTCUTS.map(([keys, action, group]) => (
-              (showHistory || group !== 'history') && (
-                <div key={keys} className="flex items-center justify-between gap-1">
+            {shortcuts.map(({ id, keys, label }) => (
+                <div key={id} className="flex items-center justify-between gap-1">
                   <dt>
                     <kbd className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px]">
-                      {keys}
+                      {formatShortcutKeys(keys)}
                     </kbd>
                   </dt>
-                  <dd>{action}</dd>
+                  <dd>{label}</dd>
                 </div>
-              )
             ))}
           </dl>
         </div>

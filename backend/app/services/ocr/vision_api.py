@@ -12,7 +12,12 @@ from app.core.config import Settings
 from app.services.ocr.base import OCRProvider
 from app.services.ocr.prompt_builder import build_extraction_prompt
 from app.services.ocr.schema import RawSheetExtraction, parse_raw_sheet_extraction
-from app.services.settings_service import EffectiveConfig, SettingsService
+from app.services.settings_service import (
+    EffectiveConfig,
+    SettingsService,
+    sanitize_urls_in_text,
+    validate_ocr_base_url,
+)
 
 _fallback_to_json_object_keys: set[tuple[str, str, str]] = set()
 
@@ -110,6 +115,21 @@ class VisionAPIOCRProvider(OCRProvider):
         self.last_usage = {"prompt_tokens": None, "completion_tokens": None}
         self.last_retry_count = 0
 
+        try:
+            validate_ocr_base_url(self.api_base_url)
+        except ValueError:
+            raise ValueError("OCR 接口地址包含不安全的账号密码或查询参数，请管理员在系统设置中重新保存") from None
+        try:
+            return await self._extract(image_path, vocab_terms)
+        except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
+            # Preserve HTTP status and timeout types for callers.
+            message = sanitize_urls_in_text(str(exc))
+            if self.api_key:
+                message = message.replace(self.api_key, "[REDACTED]")
+            exc.args = (message,)
+            raise exc from None
+
+    async def _extract(self, image_path: Path, vocab_terms: list[str] | None) -> tuple[RawSheetExtraction, dict]:
         if not self.api_key:
             raise RuntimeError("未配置 OCR API Key")
 

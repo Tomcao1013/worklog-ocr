@@ -35,6 +35,7 @@ def test_prompt_builder_loads_all_skills_and_injects_vocab():
     assert "has_brace" in p1.system_prompt
     assert "linked_row_refs" in p1.system_prompt
     assert "row_total" in p1.system_prompt
+    assert "bbox_norm" in p1.system_prompt
 
     assert "全绒" in p1.user_prompt
     assert "RawSheetExtraction" not in p1.user_prompt
@@ -46,6 +47,19 @@ def test_prompt_builder_loads_all_skills_and_injects_vocab():
     assert p1.prompt_version.startswith("skills-v1-")
     assert p1.prompt_version == p1_dup.prompt_version
     assert p1.prompt_version != p2.prompt_version
+
+
+def test_optional_row_and_cell_boxes_fail_softly():
+    valid = [100, 200, 900, 260]
+    for box in (valid, (100.2, 199.9, 900, 260), [-1, 0, 500, 500], [500, 100, 400, 200],
+                [100, 200, 1200, 300], "bad", [True, 0, 10, 10], [0, 1, 2], [0, 0, 1, float('nan')]):
+        row = RowExtraction.model_validate({
+            "row_seq": 1, "section": "upper_main", "emp_label_raw": "506", "bbox_norm": box,
+            "daily_cells": [{"col_index": 1, "value": 42, "bbox_norm": box}],
+        })
+        expected = valid if box == valid or isinstance(box, tuple) else None
+        assert row.bbox_norm == row.daily_cells[0].bbox_norm == expected
+        assert row.daily_cells[0].value == 42
 
 
 def test_soft_parse_preserves_raw_text_on_bad_number():

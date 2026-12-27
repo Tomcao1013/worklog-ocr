@@ -3,9 +3,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, status
@@ -14,7 +17,6 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
 from app.models import AppSetting
-from app.services.audit import log_audit
 
 SettingValueType = Literal["str", "int", "float", "bool", "secret"]
 
@@ -248,6 +250,17 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             default="xlsx",
             choices=("xlsx", "csv"),
         ),
+        SettingSpec(
+            key="backup.interval_days",
+            group="backup",
+            label="数据库备份提醒周期（天）",
+            description="超过该天数未热备则提醒，1–365 整数",
+            value_type="int",
+            env_attr="BACKUP_INTERVAL_DAYS",
+            default=7,
+            min_value=1,
+            max_value=365,
+        ),
     ]
 }
 
@@ -285,6 +298,7 @@ class EffectiveConfig:
 
     upload_max_image_bytes: int = 15 * 1024 * 1024
     export_default_format: str = "xlsx"
+    backup_interval_days: int = 7
 
     # Legacy uppercase aliases for smooth compatibility
     @property
@@ -335,7 +349,7 @@ class EffectiveConfig:
         """Return non-secret effective configuration for persistence on SubmissionImage."""
         return {
             "ocr.provider": self.ocr_provider,
-            "ocr.api_base_url": self.ocr_api_base_url,
+            "ocr.api_base_url": sanitize_url_for_display(self.ocr_api_base_url),
             "ocr.model": self.ocr_model,
             "ocr.timeout_seconds": self.ocr_timeout_seconds,
             "ocr.structured_mode": self.ocr_structured_mode,
@@ -389,9 +403,132 @@ def decrypt_secret(ciphertext: str, cfg: Settings = settings) -> str:
         raise RuntimeError("Failed to decrypt stored secret; check APP_CONFIG_ENC_KEY") from exc
 
 
+_SENSITIVE_KEY = re.compile(
+    r"password|passwd|pwd|secret|apikey|token|enckey|encryptionkey|fernetkey|privatekey|"
+    r"signingkey|accesskey|sessionkey|authorization|cookie|encryptedvalue|"
+    r"密码|口令|密钥|秘钥|私钥|令牌|凭据|凭证|授权码|访问码", re.IGNORECASE,
+)
+_ASSIGNMENT = r'''(?<![\w.-])(["'“‘]?[\w.-]+["'”’]?)\s*[:=：＝][ \t]*'''
+
+
+def is_sensitive_key(key: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", key)
+    return _SENSITIVE_KEY.search(re.sub(r"[-_\s]", "", normalized)) is not None
+
+
+def _decode_url_text(text: str) -> str:
+    # Decode for inspection only. Never rebuild an endpoint from decoded separators.
+    for _ in range(4):
+        decoded = unicodedata.normalize("NFKC", unquote(text))
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def sanitize_url_for_display(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[REDACTED]"
+    # Only userinfo, query and fragment can be removed without changing the endpoint.
+    authority = parts.netloc.rsplit("@", 1)[-1]
+    # A path assignment is not safe to display, regardless of the field name.
+    path = _decode_url_text(parts.path)
+    host = unicodedata.normalize("NFKC", authority)
+    if (re.search(r"[:=?#]", path)
+            or re.search(r"%[0-9a-fA-F]{2}|sk-[A-Za-z0-9_-]{8,}|(?i:bearer(?:[+\s]|$))", host + path)
+            or re.search(r'[%@=\s"\\]', host)
+            or re.search(r':(?![0-9]+$)', authority.rpartition("]")[2])):
+        return "[REDACTED]"
+    return urlunsplit((parts.scheme, authority, parts.path, "", ""))
+
+
+_URL_SCHEME = r"(?i:https?(?::|%(?:25)*3a)(?:/|%(?:25)*2f){2})"
+_URL_IN_TEXT_RE = re.compile(rf'{_URL_SCHEME}(?:(?!{_URL_SCHEME})[^\s"<>，；。！？、（）【】《》])*')
+_URL_SEPARATOR = re.compile(rf"[\s,;，；。！？、]+(?={_URL_SCHEME})")
+_URL_ATOM = r"[\w.~-]+"
+_COMPLETE_SUFFIX = re.compile(rf"(?:[?#&]{_URL_ATOM}(?:={_URL_ATOM})?)+")
+
+
+def sanitize_url_match(match: re.Match[str], *, next_field_masked: bool = False) -> str | None:
+    """None means the URL boundary is ambiguous: suppress the entire remainder."""
+    url = match.group()
+    trimmed = url.rstrip(",;")
+    if match.start() and match.string[match.start() - 1] == "'":
+        quoted = url.rstrip(".,;)]}")
+        if quoted.endswith("'"):
+            trimmed = quoted[:-1]
+    clean = sanitize_url_for_display(trimmed)
+    if clean == "[REDACTED]" or not urlsplit(trimmed).netloc:
+        return None
+
+    if match.end() < len(match.string):
+        # ASCII commas and semicolons are consumed by the URL matcher.
+        separated = _URL_SEPARATOR.match(match.string, match.start() + len(trimmed))
+        suffix = re.search(r"[?#].*", trimmed)
+        if suffix:
+            # Discard the entire suffix. Only resume at an independent URL
+            # after complete, unquoted atoms, never inside a pending value.
+            # Only whitespace in the original separator establishes a boundary.
+            if (not separated or not any(char.isspace() for char in separated[0])
+                    or not _COMPLETE_SUFFIX.fullmatch(_decode_url_text(suffix[0]))):
+                return None
+        elif not separated:
+            if _URL_IN_TEXT_RE.match(match.string, match.end()):
+                return None
+            # An assignment or userinfo may straddle the match boundary.
+            if not next_field_masked:
+                continuation = _decode_url_text(match.string[match.end():])
+                if re.search(r'''[:=?#@"'“‘]''', continuation):
+                    return None
+    return clean + url[len(trimmed):]
+
+
+def sanitize_urls_in_text(text: str) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for match in _URL_IN_TEXT_RE.finditer(text):
+        parts.append(text[cursor:match.start()])
+        clean = sanitize_url_match(match)
+        if clean is None:
+            parts.append("[REDACTED]")
+            return "".join(parts)
+        parts.append(clean)
+        cursor = match.end()
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def sanitize_urls_in_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_urls_in_text(value)
+    if isinstance(value, dict):
+        return {k: sanitize_urls_in_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_urls_in_value(v) for v in value]
+    return value
+
+
+def validate_ocr_base_url(url: str) -> None:
+    message = "接口地址不能包含账号密码、查询参数或锚点，请将密钥填写在 API Key 栏"
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if (parts.username is not None or parts.password is not None or "?" in url or "#" in url
+            or sanitize_url_for_display(url) == "[REDACTED]" or "[REDACTED]" in url):
+        raise ValueError(message)
+
+
 def _coerce_and_validate(spec: SettingSpec, raw_value: Any) -> Any:
     if spec.value_type in ("str", "secret"):
         val = "" if raw_value is None else str(raw_value).strip()
+        if spec.key == "ocr.api_base_url":
+            try:
+                validate_ocr_base_url(val)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         if spec.choices and val not in spec.choices:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -414,7 +551,7 @@ def _coerce_and_validate(spec: SettingSpec, raw_value: Any) -> Any:
             detail=f"{spec.key} 必须为布尔值",
         )
     if spec.value_type == "int":
-        if isinstance(raw_value, bool):
+        if isinstance(raw_value, bool) or (spec.key == "backup.interval_days" and type(raw_value) is not int):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{spec.key} 必须为整数")
         try:
             val = int(raw_value)
@@ -510,6 +647,7 @@ class SettingsService:
             auto_verify_green=cfg.AUTO_VERIFY_GREEN,
             upload_max_image_bytes=cfg.MAX_IMAGE_BYTES,
             export_default_format=cfg.EXPORT_DEFAULT_FORMAT,
+            backup_interval_days=cfg.BACKUP_INTERVAL_DAYS,
         )
 
     @classmethod
@@ -542,11 +680,19 @@ class SettingsService:
         if cached is not None and (now - cached[0]) < cls.TTL_SECONDS:
             return cached[1]
 
-        rows = {row.key: row for row in db.scalars(select(AppSetting)).all()}
+        snapshot = select(AppSetting).execution_options(populate_existing=True)
+        rows = {row.key: row for row in db.scalars(snapshot)}
         resolved: dict[str, Any] = {}
         for key, spec in SETTING_SPECS.items():
             val, _ = cls._resolve_value_and_source(spec, rows.get(key), cfg)
             resolved[key] = val
+
+        # 旧库可能只覆盖了地址，不能将环境密钥发送到该地址。
+        key_row = rows.get("ocr.api_key")
+        if (key_row is None or not key_row.encrypted_value) and (
+            str(resolved["ocr.api_base_url"]).strip().rstrip("/") != cfg.OCR_API_BASE_URL.strip().rstrip("/")
+        ):
+            resolved["ocr.api_key"] = ""
 
         eff = EffectiveConfig(
             ocr_provider=str(resolved["ocr.provider"]),
@@ -569,19 +715,39 @@ class SettingsService:
             auto_verify_green=bool(resolved["reconcile.auto_verify_green"]),
             upload_max_image_bytes=int(resolved["upload.max_image_bytes"]),
             export_default_format=str(resolved["export.default_format"]),
+            backup_interval_days=resolved["backup.interval_days"],
         )
         cls._cache[bkey] = (now, eff)
         return eff
 
+    @staticmethod
+    def inherited_version_key(key: str) -> str:
+        # Keep the namespace so OCR snapshots include the version without an override.
+        return f"{key}.__inherited_version"
+
     @classmethod
     def get_public_items(cls, db: Session, cfg: Settings = settings) -> list[dict[str, Any]]:
-        rows = {row.key: row for row in db.scalars(select(AppSetting)).all()}
+        snapshot = select(AppSetting).execution_options(populate_existing=True)
+        rows = {row.key: row for row in db.scalars(snapshot)}
+        from app.services.audit import sanitize_audit_summary
+
         items: list[dict[str, Any]] = []
         for spec in SETTING_SPECS.values():
             row = rows.get(spec.key)
+            version_row = row or rows.get(cls.inherited_version_key(spec.key))
             val, source = cls._resolve_value_and_source(spec, row, cfg)
             has_value = bool(val) if spec.is_secret else (val is not None)
             public_val = mask_secret(val) if spec.is_secret else val
+            needs_url_resave = False
+            if spec.key == "ocr.api_base_url":
+                if source == "db":
+                    try:
+                        validate_ocr_base_url(val or "")
+                    except ValueError:
+                        needs_url_resave = True
+                public_val = sanitize_url_for_display(val or "")
+            if not spec.is_secret and isinstance(public_val, str):
+                public_val = sanitize_audit_summary(public_val)
             constraints: dict[str, Any] = {}
             if spec.min_value is not None:
                 constraints["min"] = spec.min_value
@@ -597,10 +763,11 @@ class SettingsService:
                     "description": spec.description,
                     "value_type": spec.value_type,
                     "value": public_val,
+                    "needs_url_resave": needs_url_resave,
                     "source": source,
                     "is_secret": spec.is_secret,
                     "has_value": has_value,
-                    "version": row.version if row else 0,
+                    "version": version_row.version if version_row else 0,
                     "updated_at": row.updated_at if row else None,
                     "constraints": constraints,
                 }
@@ -627,77 +794,58 @@ class SettingsService:
                 )
             spec = SETTING_SPECS[key]
             existing = db.get(AppSetting, key)
+            version_row = existing or db.get(AppSetting, cls.inherited_version_key(key))
+            current_version = version_row.version if version_row else 0
             expected_version = item.get("version")
-            if expected_version is not None:
-                current_version = existing.version if existing else 0
-                if int(expected_version) != current_version:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"配置项 {key} 已被其他管理员修改，请刷新后重试",
-                    )
+            if expected_version is not None and int(expected_version) != current_version:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"配置项 {key} 已被其他管理员修改，请刷新后重试",
+                )
 
             clear = bool(item.get("clear", False))
             raw_val = item.get("value")
 
+            if clear:
+                if existing is not None:
+                    # Delete the override, retaining only its successor version.
+                    db.delete(existing)
+                    db.add(AppSetting(key=cls.inherited_version_key(key),
+                                      version=current_version + 1, updated_by=actor_id))
+                changed_diff[key] = {"action": "cleared" if spec.is_secret else "reset_to_default"}
+                continue
+            if spec.is_secret and (raw_val is None or not str(raw_val).strip()):
+                continue  # Blank secret preserves existing DB/env value.
+
+            coerced = _coerce_and_validate(spec, raw_val)
             if spec.is_secret:
-                if clear:
-                    if existing is not None:
-                        db.delete(existing)
-                    changed_diff[key] = {"action": "cleared"}
-                    continue
-                if raw_val is None or str(raw_val).strip() == "":
-                    # Blank secret preserves existing DB/env value
-                    continue
-                secret_str = _coerce_and_validate(spec, raw_val)
-                enc = encrypt_secret(secret_str, cfg)
-                if existing is None:
-                    db.add(
-                        AppSetting(
-                            key=key,
-                            value_json=None,
-                            is_secret=True,
-                            encrypted_value=enc,
-                            version=1,
-                            updated_by=actor_id,
-                        )
-                    )
-                else:
-                    existing.encrypted_value = enc
-                    existing.value_json = None
-                    existing.is_secret = True
-                    existing.version += 1
-                    existing.updated_by = actor_id
-                changed_diff[key] = {"action": "updated", "masked": mask_secret(secret_str)}
+                encrypted = encrypt_secret(coerced, cfg)
+                serialized = None
+                changed_diff[key] = {"action": "updated", "masked": mask_secret(coerced)}
             else:
-                if clear:
-                    if existing is not None:
-                        db.delete(existing)
-                    changed_diff[key] = {"action": "reset_to_default"}
-                    continue
-                old_val, _ = cls._resolve_value_and_source(spec, existing, cfg)
-                coerced = _coerce_and_validate(spec, raw_val)
+                encrypted = None
                 serialized = json.dumps(coerced, ensure_ascii=False)
-                if existing is None:
-                    db.add(
-                        AppSetting(
-                            key=key,
-                            value_json=serialized,
-                            is_secret=False,
-                            encrypted_value=None,
-                            version=1,
-                            updated_by=actor_id,
-                        )
-                    )
-                else:
-                    existing.value_json = serialized
-                    existing.encrypted_value = None
-                    existing.is_secret = False
-                    existing.version += 1
-                    existing.updated_by = actor_id
+                old_val, _ = cls._resolve_value_and_source(spec, existing, cfg)
                 if old_val != coerced:
+                    if key == "ocr.api_base_url":
+                        old_val = sanitize_url_for_display(old_val or "")
+                        coerced = sanitize_url_for_display(coerced)
                     changed_diff[key] = {"from": old_val, "to": coerced}
 
+            if existing is None:
+                if version_row is not None:
+                    db.delete(version_row)
+                existing = AppSetting(key=key)
+                db.add(existing)
+            existing.value_json = serialized
+            existing.encrypted_value = encrypted
+            existing.is_secret = spec.is_secret
+            existing.version = current_version + 1
+            existing.updated_by = actor_id
+
         if changed_diff:
+            from app.services.audit import log_audit
+
             log_audit(
                 db,
                 actor_id=actor_id,

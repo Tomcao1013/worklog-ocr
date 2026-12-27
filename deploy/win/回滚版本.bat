@@ -1,6 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
+echo 回滚仅切换程序版本，保留数据库和原始单据图片。
 set "WORKLOG_SERVER_ROOT=%~dp0"
 set "UV_PYTHON=3.12"
 (

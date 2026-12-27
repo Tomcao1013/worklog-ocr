@@ -1,3 +1,4 @@
+import json
 import logging
 from decimal import Decimal
 
@@ -6,10 +7,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import hash_password
-from app.models import Employee, PieceRate, SpecVocabulary, User
+from app.models import AppSetting, Employee, PieceRate, SpecVocabulary, Submission, User
 from app.services.employee_import import load_employees_from_file
 
 logger = logging.getLogger(__name__)
+
+ADMIN_PASSWORD_CHANGED = "admin_initial_password_changed"
 
 DEFAULT_USERS = [
     ("admin", "admin123", "系统管理员", "admin"),
@@ -93,12 +96,14 @@ def seed_default_users(db: Session) -> None:
                     is_active=True,
                 )
             )
+            if username == "admin" and db.get(AppSetting, ADMIN_PASSWORD_CHANGED) is None:
+                db.add(AppSetting(key=ADMIN_PASSWORD_CHANGED, value_json=json.dumps(False)))
             created = True
     if created:
         db.commit()
 
 
-def _load_seed_employees() -> list[tuple[str, str, str]]:
+def _load_seed_employees() -> list[tuple[str, str, str]] | None:
     db_path = settings.resolved_employee_db_path
     if db_path.is_file():
         try:
@@ -108,63 +113,36 @@ def _load_seed_employees() -> list[tuple[str, str, str]]:
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("Failed to load employee DB from %s, falling back to defaults: %s", db_path, exc)
 
-    return list(DEFAULT_EMPLOYEES)
+    return None
 
 
-def seed_default_master_data(db: Session) -> None:
-    changed = False
+def seed_default_master_data(db: Session, *, is_existing_db: bool = False) -> None:
+    marker = "master_data_seeded_v1"
+    if db.get(AppSetting, marker) is not None:
+        return
 
-    for emp_code, name, workshop in _load_seed_employees():
-        existing = db.scalar(select(Employee).where(Employee.emp_code == emp_code))
-        if existing is None:
-            db.add(Employee(emp_code=emp_code, name=name, workshop=workshop, is_active=True))
-            changed = True
-        elif existing.name == f"员工{emp_code}" and (existing.name != name or existing.workshop != workshop):
-            existing.name = name
-            existing.workshop = workshop
-            changed = True
+    # Default users may have just been created, so their presence alone cannot identify upgrades.
+    allow_demo = settings.SEED_DEMO or not settings.requires_production_security
+    if not is_existing_db and allow_demo and not any(
+        db.scalar(select(model.id).limit(1)) is not None
+        for model in (Employee, PieceRate, SpecVocabulary, Submission)
+    ):
+        employees = _load_seed_employees()
+        for emp_code, name, workshop in employees or DEFAULT_EMPLOYEES:
+            db.add(Employee(
+                emp_code=emp_code, name=name, workshop=workshop,
+                is_active=True, is_sample=employees is None,
+            ))
+        for product_key, process_type, unit_price, workshop, remark in DEFAULT_PIECE_RATES:
+            db.add(PieceRate(
+                product_key=product_key, process_type=process_type, unit_price=unit_price,
+                workshop=workshop, remark=remark, is_active=True, is_sample=True,
+            ))
+        for vocab_type, category, raw_pattern, canonical_value, priority in DEFAULT_VOCABULARIES:
+            db.add(SpecVocabulary(
+                vocab_type=vocab_type, category=category, raw_pattern=raw_pattern,
+                canonical_value=canonical_value, priority=priority, is_active=True,
+            ))
 
-
-    for product_key, process_type, unit_price, workshop, remark in DEFAULT_PIECE_RATES:
-        existing = db.scalar(
-            select(PieceRate).where(
-                PieceRate.product_key == product_key,
-                PieceRate.process_type == process_type,
-                PieceRate.workshop == workshop,
-            )
-        )
-        if existing is None:
-            db.add(
-                PieceRate(
-                    product_key=product_key,
-                    process_type=process_type,
-                    unit_price=unit_price,
-                    workshop=workshop,
-                    remark=remark,
-                    is_active=True,
-                )
-            )
-            changed = True
-
-    for vocab_type, category, raw_pattern, canonical_value, priority in DEFAULT_VOCABULARIES:
-        existing = db.scalar(
-            select(SpecVocabulary).where(
-                SpecVocabulary.vocab_type == vocab_type,
-                SpecVocabulary.raw_pattern == raw_pattern,
-            )
-        )
-        if existing is None:
-            db.add(
-                SpecVocabulary(
-                    vocab_type=vocab_type,
-                    category=category,
-                    raw_pattern=raw_pattern,
-                    canonical_value=canonical_value,
-                    priority=priority,
-                    is_active=True,
-                )
-            )
-            changed = True
-
-    if changed:
-        db.commit()
+    db.add(AppSetting(key=marker, value_json="1"))
+    db.commit()

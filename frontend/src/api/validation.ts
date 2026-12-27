@@ -10,22 +10,20 @@ const SNAPSHOT_FIELDS: (keyof OCRSnapshot)[] = [
   'unit_price',
 ]
 
-function parseDecimal(num: number): { value: bigint; scale: number } {
-  const str = num.toString().toLowerCase()
-  const [mantissa, expPart] = str.split('e')
-  const exp = expPart ? parseInt(expPart, 10) : 0
-  const negative = mantissa.startsWith('-')
-  const unsigned = negative ? mantissa.slice(1) : mantissa
-  const [intPart, fracPart = ''] = unsigned.split('.')
-  const digits = BigInt(intPart + fracPart)
-  const rawScale = fracPart.length - exp
-  if (rawScale >= 0) {
-    return { value: negative ? -digits : digits, scale: rawScale }
-  }
-  return {
-    value: (negative ? -digits : digits) * 10n ** BigInt(-rawScale),
-    scale: 0,
-  }
+type DecimalInput = number | string | null | undefined
+
+function parseDecimal(input: DecimalInput) {
+  if (input == null) return null
+  const match = /^([+-]?)(\d+\.?\d*|\.\d+)(?:e([+-]?\d+))?$/i.exec(String(input).trim())
+  if (!match) return null
+  const [, sign, mantissa, exponent = '0'] = match
+  const exp = BigInt(exponent)
+  // Bound powers of ten from untrusted scientific notation.
+  if (exp < -10000n || exp > 10000n) return null
+  const [whole, fraction = ''] = mantissa.split('.')
+  const value = BigInt(sign + whole + fraction)
+  const scale = BigInt(fraction.length) - exp
+  return scale < 0n ? { value: value * 10n ** -scale, scale: 0n } : { value, scale }
 }
 
 /**
@@ -33,24 +31,70 @@ function parseDecimal(num: number): { value: bigint; scale: number } {
  * Backend Decimal calculation remains the authoritative source of truth.
  */
 export function computePreviewAmount(quantity: number | null, unitPrice: number | null): number | null {
-  if (quantity === null || unitPrice === null) return null
-  if (!Number.isFinite(quantity) || !Number.isFinite(unitPrice)) return null
+  const cents = computeRecordAmountCentsBigInt(quantity, unitPrice)
+  return cents === null ? null : Number(`${cents}e-2`)
+}
 
+function roundToCents(value: bigint, scale: bigint): bigint {
+  if (scale <= 2n) return value * 10n ** (2n - scale)
+  const divisor = 10n ** (scale - 2n)
+  const rounded = ((value < 0n ? -value : value) + divisor / 2n) / divisor
+  return value < 0n ? -rounded : rounded
+}
+
+export function computeRecordAmountCentsBigInt(quantity: DecimalInput, unitPrice: DecimalInput): bigint | null {
   const q = parseDecimal(quantity)
   const p = parseDecimal(unitPrice)
-  const product = q.value * p.value
-  const totalScale = q.scale + p.scale
+  return q && p ? roundToCents(q.value * p.value, q.scale + p.scale) : null
+}
 
-  if (totalScale <= 2) {
-    const scaled = product * 10n ** BigInt(2 - totalScale)
-    return Number(scaled) / 100
+export function parseAmountToCentsBigInt(val: DecimalInput): bigint | null {
+  const amount = parseDecimal(val)
+  return amount && roundToCents(amount.value, amount.scale)
+}
+
+export function formatCentsBigInt(cents: bigint, { signed = false, currency = true }: { signed?: boolean; currency?: boolean } = {}): string {
+  const magnitude = cents < 0n ? -cents : cents
+  const sign = cents < 0n ? '-' : signed && cents > 0n ? '+' : ''
+  return `${sign}${currency ? '¥' : ''}${(magnitude / 100n).toLocaleString('zh-CN')}.${String(magnitude % 100n).padStart(2, '0')}`
+}
+
+type AmountRow = Pick<WorkRecord, 'quantity' | 'unit_price' | 'amount'>
+
+// Round each line before adding, just as the backend does.
+export function sumRecordAmountsExact(records: readonly AmountRow[]): number {
+  let cents = 0n
+  for (const row of records) {
+    cents += computeRecordAmountCentsBigInt(row.quantity, row.unit_price) ?? parseAmountToCentsBigInt(row.amount) ?? 0n
   }
+  return Number(`${cents}e-2`)
+}
 
-  const divisor = 10n ** BigInt(totalScale - 2)
-  const absProduct = product < 0n ? -product : product
-  const roundedAbs = (absProduct + divisor / 2n) / divisor
-  const signed = product < 0n ? -roundedAbs : roundedAbs
-  return Number(signed) / 100
+export function summarizeQuantitiesByUnit(records: readonly Pick<WorkRecord, 'unit' | 'quantity'>[]) {
+  const sums = new Map<string, { value: bigint; scale: bigint }>()
+  for (const { unit, quantity } of records) {
+    const next = parseDecimal(quantity)
+    if (!next) continue
+    const key = unit.trim() || '条'
+    const prev = sums.get(key) ?? { value: 0n, scale: 0n }
+    const scale = prev.scale > next.scale ? prev.scale : next.scale
+    const value = prev.value * 10n ** (scale - prev.scale) + next.value * 10n ** (scale - next.scale)
+    sums.set(key, { value, scale })
+  }
+  return Array.from(sums, ([unit, { value, scale }]) => ({ unit, total: Number(`${value}e-${scale}`) }))
+}
+
+export function computeProcessTotalsExact(records: readonly WorkRecord[]) {
+  function totals(process: WorkRecord['process_type']) {
+    const rows = records.filter(row => row.process_type === process)
+    const quantities = summarizeQuantitiesByUnit(rows)
+    return {
+      quantity: quantities.length === 1 ? quantities[0].total : null,
+      quantities,
+      amount: sumRecordAmountsExact(rows),
+    }
+  }
+  return { main: totals('main'), chemao: totals('chemao'), chengmao: totals('chengmao') }
 }
 
 function numbersEqual(a: number | null | undefined, b: number | null | undefined, tol: number): boolean {

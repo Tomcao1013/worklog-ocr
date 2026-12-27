@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp } from 'lucide-react'
+import { ChevronDown, ChevronUp, ChevronsUpDown } from 'lucide-react'
 
 interface SortableThProps {
   label: string
@@ -11,7 +11,7 @@ interface SortableThProps {
 
 export function SortableTh({ label, sortKey, activeSort, order, onSort, align = 'left' }: SortableThProps) {
   const active = sortKey === activeSort
-  const Chevron = order === 'asc' ? ChevronUp : ChevronDown
+  const Chevron = !active ? ChevronsUpDown : order === 'asc' ? ChevronUp : ChevronDown
   return (
     <th scope="col" aria-sort={active ? (order === 'asc' ? 'ascending' : 'descending') : 'none'}>
       <button
@@ -22,7 +22,7 @@ export function SortableTh({ label, sortKey, activeSort, order, onSort, align = 
         } ${active ? 'text-blue-700' : ''}`}
       >
         {label}
-        {active && <Chevron className="h-3 w-3" aria-hidden="true" />}
+        <Chevron className={`h-[14px] w-[14px] shrink-0 ${active ? '' : 'text-slate-500'}`} aria-hidden="true" />
       </button>
     </th>
   )

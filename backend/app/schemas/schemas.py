@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ===== Shared Literals =====
 FlagSeverity = Literal["error", "warning", "info"]
@@ -10,12 +10,26 @@ SectionType = Literal["upper_main", "bottom_process"]
 QuantitySource = Literal["row_total", "daily_sum_fallback", "manual"]
 TriageStatus = Literal["green", "yellow", "red"]
 SubmissionStatus = Literal["draft", "pending_review", "approved", "rejected"]
-OCRStatus = Literal["pending", "processing", "completed", "failed"]
+OCRStatus = Literal["pending", "processing", "completed", "failed", "manual"]
 VocabType = Literal["hint_term", "alias_rule"]
 VocabCategory = Literal["product", "craft", "unit", "process"]
 
 
+GuideStep = Literal["new", "started", "uploaded", "completed"]
+GuideEvent = Literal["start", "skip"]
+
+
 # ===== Auth =====
+class UserGuideOut(BaseModel):
+    step: GuideStep
+    skipped: bool
+
+
+class UserGuideEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event: GuideEvent
+
+
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
@@ -36,6 +50,8 @@ class UserOut(BaseModel):
     is_active: bool
     last_login_at: datetime | None = None
     created_at: datetime
+    ocr_provider: str | None = None
+    is_mock_mode: bool | None = None
 
 
 class TokenResponse(BaseModel):
@@ -126,8 +142,13 @@ class SubmissionImageOut(BaseModel):
     ocr_provider: str
     prompt_version: str | None = None
     ocr_status: OCRStatus
+    ocr_original_amount: str | None = None
     created_at: datetime
     ocr_error: str | None = None
+    ocr_generation: int = 1
+    ocr_started_at: datetime | None = None
+    image_rev: int = 1
+    ocr_evidence: dict[str, Any] | None = None
     preprocess_meta: dict[str, Any] | None = None
     sheet_no: str | None = None
     form_title: str | None = None
@@ -178,6 +199,7 @@ class WorkRecordOut(BaseModel):
     is_verified: bool
     is_manually_edited: bool
     ocr_snapshot: OCRSnapshot | None = None
+    ocr_evidence: dict[str, Any] | None = None
     daily_cells: list[DailyCellOut] = Field(default_factory=list)
     note: str | None
     created_at: datetime
@@ -214,6 +236,7 @@ class SubmissionDetail(BaseModel):
     remark: str
     status: SubmissionStatus
     version: int = 1
+    export_stale: bool
     reviewer_id: int | None = None
     reviewer_name: str | None = None
     review_comment: str | None = None
@@ -226,6 +249,20 @@ class SubmissionDetail(BaseModel):
     records: list[WorkRecordOut]
     review_events: list[ReviewEventOut] = Field(default_factory=list)
     validation: ValidationSummary
+    rule_change_notice: str | None = None
+
+
+class ReprocessImageRequest(BaseModel):
+    version: int | None = Field(default=None, strict=True)
+    extra_rotate_cw: Literal[0, 90, 180, 270] | None = None
+    reset_rotation: bool = False
+
+    @field_validator("extra_rotate_cw", mode="before")
+    @classmethod
+    def require_integer_angle(cls, value):
+        if value is not None and type(value) is not int:
+            raise ValueError("旋转角度必须为整数")
+        return value
 
 
 class SubmissionListItem(BaseModel):
@@ -252,6 +289,8 @@ class SubmissionListItem(BaseModel):
 
 
 class FinanceSubmissionListItem(SubmissionListItem):
+    first_image_id: int | None = None
+    first_image_rev: int | None = None
     ocr_failed_count: int = 0
     ocr_processing_count: int = 0
 
@@ -283,6 +322,9 @@ class FinanceSummaryItem(BaseModel):
     submitted_at: datetime | None
     reviewed_at: datetime | None
     updated_at: datetime
+    remark: str = ""
+    review_comment_summary: str | None = None
+    total_amount: float = 0.0
 
 
 class FinanceMonthSummary(BaseModel):
@@ -300,6 +342,7 @@ class FinanceSummaryOut(BaseModel):
     drafts: list[FinanceSummaryItem]
     pending: list[FinanceSummaryItem]
     month: FinanceMonthSummary
+    recent: list[FinanceSummaryItem] = Field(default_factory=list)
 
 
 class SubmissionCreate(BaseModel):
@@ -330,18 +373,32 @@ class WorkRecordUpsert(BaseModel):
     daily_cells: list[DailyCellUpsert] | None = None
 
 
+class SubmissionSubmitRequest(BaseModel):
+    version: int | None = None
+
+
 class SubmissionUpdate(BaseModel):
     work_date: date | None = None
     remark: str | None = None
     version: int | None = None
     images: list[SubmissionImageUpdate] | None = None
     records: list[WorkRecordUpsert] = Field(default_factory=list)
+    deleted_record_ids: list[int] | None = None
+
+
+SubmissionUpdateRequest = SubmissionUpdate
 
 
 # ===== Admin =====
 class AdminStats(BaseModel):
     pending_review: int = 0
     today_submitted: int = 0
+    export_due_count: int = 0
+    reexport_due_count: int = 0
+    business_date: date
+    today_drafts: int = 0
+    today_pending: int = 0
+    today_unexported: int = 0
     approved: int = 0
     rejected: int = 0
     oldest_pending_hours: float | None = None
@@ -349,6 +406,7 @@ class AdminStats(BaseModel):
 
 
 class AdminSubmissionListItem(SubmissionListItem):
+    export_stale: bool
     uploader_id: int
     uploader_name: str
     uploader_username: str
@@ -364,6 +422,7 @@ class AdminSubmissionListResponse(BaseModel):
 
 
 class ReviewRequest(BaseModel):
+    risk_acknowledgements: list[str] | None = None
     action: Literal["approve", "reject"]
     review_comment: str | None = None
     version: int | None = None
@@ -380,9 +439,19 @@ class SubmissionNeighbors(BaseModel):
     next_id: int | None = None
     next_pending_id: int | None = None
     remaining_pending_count: int = 0
+    next_in_queue_id: int | None = None
+    remaining_in_queue: int = 0
+    remaining_global_pending: int = 0
 
 
 # ===== Settings =====
+class BackupStatusOut(BaseModel):
+    last_backup_at: datetime | None = None
+    days_since_last_backup: int | None = None
+    backup_interval_days: int
+    due: bool
+
+
 class SettingUpdate(BaseModel):
     key: str
     value: Any = None
@@ -439,6 +508,7 @@ class AuditLogOut(BaseModel):
     id: int
     actor_id: int | None = None
     actor_name: str | None = None
+    actor_name_snapshot: str | None = None
     actor_username: str | None = None
     action: str
     resource_type: str

@@ -70,6 +70,8 @@ class ReconciledDailyCell(BaseModel):
 
 class ReconciledRecord(BaseModel):
     row_index: int
+    bbox_norm: list[int] | None = None
+    cell_bboxes: dict[str, list[int]] = Field(default_factory=dict)
     section: SectionType
     block_index: int = 1
     emp_label_raw: str

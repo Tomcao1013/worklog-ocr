@@ -98,6 +98,8 @@ def test_audit_logs_filtering_pagination_and_secret_redaction(test_env):
             summary="更新敏感配置",
             diff={
                 "ocr.api_key": "sk-super-secret-123",
+                "encryption_key": "private-key",
+                "APP_CONFIG_ENC_KEY": "config-key",
                 "nested": {"password": "plain-password", "token": "tok-xyz", "safe_key": "ok"},
             },
         )
@@ -137,6 +139,8 @@ def test_audit_logs_filtering_pagination_and_secret_redaction(test_env):
     assert len(items) == 1
     diff = items[0]["diff"]
     assert diff["ocr.api_key"] == "***REDACTED***"
+    assert diff["encryption_key"] == "***REDACTED***"
+    assert diff["APP_CONFIG_ENC_KEY"] == "***REDACTED***"
     assert diff["nested"]["password"] == "***REDACTED***"
     assert diff["nested"]["token"] == "***REDACTED***"
     assert diff["nested"]["safe_key"] == "ok"
@@ -187,6 +191,42 @@ def test_audit_logs_filtering_pagination_and_secret_redaction(test_env):
     assert {i["id"] for i in p1["items"]}.isdisjoint({i["id"] for i in p2["items"]})
 
 
+def test_audit_storyline_and_actor_snapshot(test_env):
+    client, Session = test_env
+    headers = _login(client, "admin", "admin123")
+    with Session() as db:
+        admin = db.query(User).filter_by(username="admin").one()
+        original = admin.display_name
+        sub = Submission(submission_no="SUB-STORY", uploader_id=admin.id, work_date=date.today())
+        db.add(sub)
+        db.flush()
+        for action in ("submission.approve", "export.submission", "submission.reopen"):
+            log_audit(db, actor_id=admin.id, action=action, resource_type="submission",
+                      resource_id=sub.id, summary="复核流程")
+        db.add(AuditLog(actor_id=admin.id, action="legacy", resource_type="user",
+                        resource_id=str(sub.id), summary="旧记录"))
+        db.commit()
+    renamed = client.patch(f"/api/admin/users/{admin.id}", headers=headers,
+                           json={"display_name": "新管理员"})
+    assert renamed.status_code == 200, renamed.text
+
+    def logs(**params):
+        resp = client.get("/api/admin/audit-logs", headers=headers, params=params)
+        assert resp.status_code == 200, resp.text
+        return resp.json()["items"]
+
+    story = logs(q="SUB-STORY", order="asc")
+    assert [row["action"] for row in story] == [
+        "submission.approve", "export.submission", "submission.reopen"
+    ]
+    assert all(row["actor_name"] == row["actor_name_snapshot"] == original for row in story)
+    assert logs(resource_type="submission", resource_id=sub.id) == story[::-1]
+    assert logs(resource_type="submission", resource_id=sub.id + 1) == []
+    assert logs(resource_type="submission", q=original) == story[::-1]
+    assert logs(q="旧记录")[0]["actor_name"] == "新管理员"
+    assert logs(action="user.update")[0]["diff"]["changed_fields"] == ["display_name"]
+
+
 def test_audit_date_filter_respects_tz_offset(test_env):
     client, Session = test_env
     admin_h = _login(client, "admin", "admin123")
@@ -211,6 +251,31 @@ def test_audit_date_filter_respects_tz_offset(test_env):
         )
         assert resp.status_code == 200, resp.text
         assert [row["resource_id"] for row in resp.json()["items"]] == expected
+
+
+def test_export_receipt_uses_only_selected_formal_history(test_env):
+    client, Session = test_env
+    admin = _login(client, "admin", "admin123")
+    with Session() as db:
+        uid = db.query(User).filter_by(username="finance1").one().id
+        for no, diff in [("PREVIEW", {"submission_status": "pending_review"}), ("OLD", {"format": "xlsx"}),
+                         ("STALE", None)]:
+            sub = Submission(submission_no=no, uploader_id=uid, work_date=date.today(), status="approved",
+                             export_stale=no == "STALE")
+            db.add(sub)
+            db.flush()
+            if diff:
+                log_audit(db, actor_id=uid, action="export.submission", resource_type="submission",
+                          resource_id=sub.id, summary=no, diff=diff)
+        db.commit()
+    for keyword, expected in [("PREVIEW", "0"), ("OLD", "1"), ("STALE", "1")]:
+        params = {"keyword": keyword, "format": "csv", "confirm_mock": True}
+        response = client.get("/api/admin/export", headers=admin, params=params)
+        assert response.status_code == 200
+        assert response.headers["X-Export-Reexport"] == expected
+        assert response.headers["X-Export-Submission-Count"] == "1"
+        assert response.headers["X-Export-Employee-Count"] == "0"
+        assert response.headers["X-Export-Total-Amount"] == "0.00"
 
 
 def test_admin_stats_oldest_pending_and_failed_images(test_env):

@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Loader2, Pencil, Plus } from 'lucide-react'
+import { Pencil, Plus } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { adminApi } from '../../api/endpoints'
 import type { Role, User } from '../../api/types'
+import { AccessCard } from '../../components/admin/AccessCard'
+import { PageFrame } from '../../components/layout/PageFrame'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { EmptyState } from '../../components/ui/EmptyState'
@@ -18,15 +20,70 @@ function AdminRoleConfirmation({ checked, onChange }: {
   onChange: (checked: boolean) => void
 }) {
   return (
-    <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 cursor-pointer">
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="h-4 w-4 rounded-md border-amber-300 text-blue-600 focus:ring-blue-500"
-      />
-      <span>我确认授予该账号管理员权限</span>
-    </label>
+    <section className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs leading-5 text-amber-900">
+      <h3 className="font-semibold">授予管理员权限</h3>
+      <p>财务处理自己的单据。管理员可以：</p>
+      <ul className="mb-2 list-disc pl-4">
+        <li>查看所有人已提交的工单，不含草稿</li>
+        <li>审核单据，决定通过或退回</li>
+        <li>维护员工、工价和规格词库</li>
+        <li>管理系统账号和系统设置</li>
+      </ul>
+      <label className="flex cursor-pointer items-center gap-2 border-t border-amber-200 pt-2">
+        <input type="checkbox" checked={checked} onChange={e => onChange(e.target.checked)} className="h-4 w-4" />
+        我确认授予该账号管理员权限
+      </label>
+    </section>
+  )
+}
+
+function SessionWarning() {
+  return (
+    <p role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900">
+      此操作将立即使对方当前登录失效，需重新登录
+    </p>
+  )
+}
+
+function PasswordFields({ initial = false }: { initial?: boolean }) {
+  const { showToast } = useToast()
+  const [password, setPassword] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [copying, setCopying] = useState(false)
+  const label = initial ? '初始密码' : '新密码'
+
+  const generate = async () => {
+    setCopying(true)
+    try {
+      const value = 'Aa1!' + crypto.randomUUID()
+      await navigator.clipboard.writeText(value)
+      setPassword(value)
+      setConfirmation(value)
+      showToast('临时密码已复制，请安全转交并提醒对方尽快修改', 'success')
+    } catch {
+      showToast('无法生成并复制密码，请手动输入', 'warning')
+    } finally {
+      setCopying(false)
+    }
+  }
+
+  return (
+    <fieldset className="space-y-3" disabled={copying}>
+      <div className="flex items-center justify-between">
+        <label htmlFor={`password-${label}`} className="text-xs font-medium text-slate-700">{label} *</label>
+        <Button type="button" variant="ghost" size="xs" loading={copying} onClick={generate}>生成并复制临时强密码</Button>
+      </div>
+      <input id={`password-${label}`} name="password" type="password" autoComplete="new-password"
+        value={password} onChange={e => setPassword(e.target.value)} placeholder="至少 6 位"
+        minLength={6} required data-autofocus={!initial || undefined}
+        className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20" />
+      <label className="block text-xs font-medium text-slate-700">确认{label} *
+        <input name="confirmation" type="password" autoComplete="new-password"
+          value={confirmation} onChange={e => setConfirmation(e.target.value)} placeholder={`再次输入${label}`}
+          minLength={6} required
+          className="mt-1 h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20" />
+      </label>
+    </fieldset>
   )
 }
 
@@ -36,15 +93,31 @@ export function AdminUsersPage() {
 
   const [loading, setLoading] = useState(true)
   const [users, setUsers] = useState<User[]>([])
+  const [loadError, setLoadError] = useState('')
+  const request = useRef(0)
   const [searchParams, setSearchParams] = useSearchParams()
   const sortParam = searchParams.get('sort')
   const sort = sortParam === 'display_name' || sortParam === 'username' || sortParam === 'last_login_at'
     ? sortParam
     : 'created_at'
   const order = searchParams.get('order') === 'desc' ? 'desc' : 'asc'
+  const [search, setSearch] = useState('')
+  const [roleFilter, setRoleFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const hasFilters = Boolean(search || roleFilter || statusFilter)
+  const resetFilters = () => {
+    setSearch('')
+    setRoleFilter('')
+    setStatusFilter('')
+  }
   const sortedUsers = useMemo(() => {
+    const query = search.trim().toLowerCase()
     const direction = order === 'asc' ? 1 : -1
-    return [...users].sort((a, b) => {
+    return users.filter(u =>
+      (!roleFilter || u.role === roleFilter) &&
+      (!statusFilter || u.is_active === (statusFilter === 'active')) &&
+      (u.display_name.toLowerCase().includes(query) || u.username.toLowerCase().includes(query)),
+    ).sort((a, b) => {
       if (sort === 'display_name' || sort === 'username') {
         return direction * a[sort].localeCompare(b[sort], 'zh-CN')
       }
@@ -54,7 +127,7 @@ export function AdminUsersPage() {
       if (!right) return -1
       return direction * (Date.parse(left) - Date.parse(right))
     })
-  }, [users, sort, order])
+  }, [users, sort, order, search, roleFilter, statusFilter])
 
   const handleSort = (key: string) => {
     const params = new URLSearchParams(searchParams)
@@ -66,9 +139,9 @@ export function AdminUsersPage() {
 
   // Create modal
   const [createOpen, setCreateOpen] = useState(false)
+  const [createdUsername, setCreatedUsername] = useState('')
   const [newUsername, setNewUsername] = useState('')
   const [newDisplayName, setNewDisplayName] = useState('')
-  const [newPassword, setNewPassword] = useState('')
   const [newRole, setNewRole] = useState<Role>('finance')
   const [confirmAdminRole, setConfirmAdminRole] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -82,32 +155,32 @@ export function AdminUsersPage() {
 
   // Reset password modal
   const [resetTarget, setResetTarget] = useState<User | null>(null)
-  const [resetPassword, setResetPassword] = useState('')
-  const [resetPasswordConfirm, setResetPasswordConfirm] = useState('')
 
   // Toggle active modal
   const [toggleTarget, setToggleTarget] = useState<User | null>(null)
 
   const loadUsers = useCallback(async () => {
+    const seq = ++request.current
     setLoading(true)
+    setLoadError('')
     try {
       const list = await adminApi.listUsers()
-      setUsers(list)
+      if (seq === request.current) setUsers(list)
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '加载账号列表失败', 'error')
+      if (seq === request.current) setLoadError(err instanceof ApiError ? err.message : '加载账号列表失败')
     } finally {
-      setLoading(false)
+      if (seq === request.current) setLoading(false)
     }
-  }, [showToast])
+  }, [])
 
   useEffect(() => {
     void loadUsers()
+    return () => { request.current++ }
   }, [loadUsers])
 
   const openCreateModal = () => {
     setNewUsername('')
     setNewDisplayName('')
-    setNewPassword('')
     setNewRole('finance')
     setConfirmAdminRole(false)
     setCreateOpen(true)
@@ -120,9 +193,25 @@ export function AdminUsersPage() {
     setConfirmEditAdmin(false)
   }
 
-  const handleCreate = async (e: FormEvent) => {
+  const confirmedPassword = (form: HTMLFormElement) => {
+    const data = new FormData(form)
+    const password = data.get('password')
+    if (typeof password !== 'string' || password.length < 6) {
+      showToast('密码至少 6 位', 'warning')
+      return
+    }
+    if (password !== data.get('confirmation')) {
+      showToast('两次输入的密码不一致', 'warning')
+      return
+    }
+    return password
+  }
+
+  const handleCreate = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
-    if (!newUsername.trim() || !newDisplayName.trim() || newPassword.length < 6) {
+    const newPassword = confirmedPassword(e.currentTarget)
+    if (!newPassword) return
+    if (!newUsername.trim() || !newDisplayName.trim()) {
       showToast('请完整填写信息，密码至少 6 位', 'warning')
       return
     }
@@ -132,17 +221,16 @@ export function AdminUsersPage() {
     }
     setSaving(true)
     try {
-      await adminApi.createUser({
+      const created = await adminApi.createUser({
         username: newUsername.trim(),
         display_name: newDisplayName.trim(),
         password: newPassword,
         role: newRole,
       })
-      showToast(newRole === 'admin' ? '管理员账号已创建' : '财务账号已创建', 'success')
+      setCreatedUsername(created.username)
       setCreateOpen(false)
       setNewUsername('')
       setNewDisplayName('')
-      setNewPassword('')
       setNewRole('finance')
       setConfirmAdminRole(false)
       void loadUsers()
@@ -181,24 +269,16 @@ export function AdminUsersPage() {
     }
   }
 
-  const handleResetPassword = async (e: FormEvent) => {
+  const handleResetPassword = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
-    if (!resetTarget) return
-    if (resetPassword.length < 6) {
-      showToast('新密码至少 6 位', 'warning')
-      return
-    }
-    if (resetPassword !== resetPasswordConfirm) {
-      showToast('两次输入的新密码不一致', 'warning')
-      return
-    }
+    if (!resetTarget || !currentUser || resetTarget.id === currentUser.id) return
+    const resetPassword = confirmedPassword(e.currentTarget)
+    if (!resetPassword) return
     setSaving(true)
     try {
       await adminApi.updateUser(resetTarget.id, { password: resetPassword })
       showToast('密码已重置，该用户需重新登录', 'success')
       setResetTarget(null)
-      setResetPassword('')
-      setResetPasswordConfirm('')
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '重置密码失败', 'error')
     } finally {
@@ -223,26 +303,62 @@ export function AdminUsersPage() {
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-6 py-6">
+    <PageFrame variant="list">
       <div className="mb-5 flex items-center justify-between">
-        <h1 className="text-lg font-semibold text-slate-900">账号管理</h1>
-        <Button onClick={openCreateModal}>
+        <h1 className="wl-page-title">账号管理</h1>
+        <Button size="md" onClick={openCreateModal}>
           <Plus className="h-4 w-4" />
           新建账号
         </Button>
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500">
-            <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-            <span>加载中…</span>
+      <div className="mb-5 grid items-start gap-5 lg:grid-cols-2">
+        <section className="space-y-2 text-slate-700">
+          <h2 className="wl-section-title text-slate-900">权限与登录</h2>
+          <p>财务只能处理本人的工单。管理员可审核所有已提交的工单，维护基础资料、账号和系统设置。</p>
+          <p>更改角色或重置密码会使原有会话立即失效。停用会同时禁止再次登录，历史记录保留。</p>
+        </section>
+        {createdUsername ? (
+        <section className="wl-panel min-w-0 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 role="status" className="break-all text-sm font-semibold text-emerald-900">账号创建成功：{createdUsername}</h2>
+            <Button type="button" variant="ghost" onClick={() => setCreatedUsername('')}>关闭提示</Button>
           </div>
-        ) : users.length === 0 ? (
-          <EmptyState title="暂无账号" />
+          <AccessCard compact key={createdUsername} />
+        </section>
+        ) : <AccessCard />}
+      </div>
+
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-slate-700">
+        <input type="search" aria-label="搜索姓名或账号" placeholder="搜索姓名或账号" value={search}
+          onChange={e => setSearch(e.target.value)} className="h-9 min-w-0 rounded-md border border-slate-300 bg-white px-3" />
+        <select aria-label="筛选角色" value={roleFilter} onChange={e => setRoleFilter(e.target.value)} className="h-9 rounded-md border border-slate-300 bg-white px-2">
+          <option value="">全部角色</option><option value="admin">管理员</option><option value="finance">财务</option>
+        </select>
+        <select aria-label="筛选状态" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="h-9 rounded-md border border-slate-300 bg-white px-2">
+          <option value="">全部状态</option><option value="active">启用</option><option value="inactive">停用</option>
+        </select>
+        {hasFilters && <Button size="md" variant="ghost" onClick={resetFilters}>重置筛选</Button>}
+        {!loadError && <span role="status" className="ml-auto text-xs text-slate-600">
+          {loading ? (users.length ? '更新中… 暂显示上次结果' : '正在加载账号…') : `共 ${sortedUsers.length} 个账号`}
+        </span>}
+      </div>
+
+      <div className="overflow-hidden rounded-[10px] border border-wl-border bg-white">
+        {loadError ? (
+          <EmptyState title={loadError} tone="error" action={<Button variant="outline" onClick={loadUsers}>重试</Button>} />
+        ) : loading && !users.length ? (
+          <div aria-hidden className="animate-pulse divide-y divide-slate-100">
+            <div className="h-10 bg-slate-50" />
+            {[1, 2, 3].map(i => <div key={i} className="flex h-12 items-center justify-between px-4">
+              <div className="h-3 w-1/4 rounded bg-slate-100" /><div className="h-3 w-1/2 rounded bg-slate-100" />
+            </div>)}
+          </div>
+        ) : sortedUsers.length === 0 ? (
+          <EmptyState title={users.length ? '没有符合条件的账号' : '暂无账号'} />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
+          <div className="overflow-x-auto" aria-busy={loading} inert={loading}>
+            <table className="wl-table w-full min-w-[920px] border-collapse text-left">
               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                 <tr>
                   <SortableTh label="显示姓名" sortKey="display_name" {...sortProps} />
@@ -276,6 +392,9 @@ export function AdminUsersPage() {
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-500 tabular-nums">
                         {u.last_login_at ? formatDateTime(u.last_login_at) : '从未登录'}
+                        {Date.now() - Date.parse(u.last_login_at ?? u.created_at) > 30 * 86400000 && (
+                          <div className="mt-1"><Badge tone="slate">超过 30 天未登录</Badge></div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-500 tabular-nums">
                         {formatDateTime(u.created_at)}
@@ -286,17 +405,13 @@ export function AdminUsersPage() {
                             <Pencil className="h-3 w-3" />
                             编辑
                           </Button>
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => {
-                              setResetTarget(u)
-                              setResetPassword('')
-                              setResetPasswordConfirm('')
-                            }}
-                          >
-                            重置密码
-                          </Button>
+                          {isSelf ? (
+                            <Button size="xs" variant="ghost" onClick={() => showToast('请点击右上角姓名 → 修改密码，验证当前密码后修改', 'info')}>
+                              修改我的密码 ↗
+                            </Button>
+                          ) : (
+                            <Button size="xs" variant="outline" onClick={() => setResetTarget(u)}>重置密码</Button>
+                          )}
                           {!isSelf && (
                             <Button
                               size="xs"
@@ -320,6 +435,7 @@ export function AdminUsersPage() {
       {/* Create modal */}
       <Modal
         open={createOpen}
+        dismissible={!saving}
         onClose={() => !saving && setCreateOpen(false)}
         title="新建账号"
         footer={
@@ -380,24 +496,14 @@ export function AdminUsersPage() {
           {newRole === 'admin' && (
             <AdminRoleConfirmation checked={confirmAdminRole} onChange={setConfirmAdminRole} />
           )}
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">初始密码 *</label>
-            <input
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="至少 6 位"
-              minLength={6}
-              required
-              className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            />
-          </div>
+          <PasswordFields initial />
         </form>
       </Modal>
 
       {/* Edit modal */}
       <Modal
         open={Boolean(editTarget)}
+        dismissible={!saving}
         onClose={() => !saving && setEditTarget(null)}
         title="编辑账号"
         footer={
@@ -418,6 +524,7 @@ export function AdminUsersPage() {
       >
         {editTarget && (
           <form id="edit-user-form" onSubmit={handleEdit} className="space-y-3.5">
+            {editRole !== editTarget.role && <SessionWarning />}
             <p className="text-xs text-slate-600">
               登录账号：<strong className="font-semibold text-slate-900 tabular-nums">{editTarget.username}</strong>
             </p>
@@ -460,6 +567,7 @@ export function AdminUsersPage() {
       {/* Reset password modal */}
       <Modal
         open={Boolean(resetTarget)}
+        dismissible={!saving}
         onClose={() => !saving && setResetTarget(null)}
         title="重置密码"
         footer={
@@ -474,40 +582,17 @@ export function AdminUsersPage() {
         }
       >
         <form id="reset-pwd-form" onSubmit={handleResetPassword} className="space-y-3">
-          <p className="text-xs text-slate-600">
-            目标账号：<strong className="font-semibold text-slate-900">{resetTarget?.display_name}</strong>（{resetTarget?.username}）
+          <p className="break-words text-sm text-wl-warning">
+            重置 <strong>{resetTarget?.display_name}（{resetTarget?.username}）</strong> 的密码后，旧密码和所有登录会话立即失效，对方需使用新密码登录。
           </p>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">新密码 *</label>
-            <input
-              type="password"
-              value={resetPassword}
-              onChange={(e) => setResetPassword(e.target.value)}
-              placeholder="至少 6 位"
-              minLength={6}
-              required
-              data-autofocus
-              className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">确认新密码 *</label>
-            <input
-              type="password"
-              value={resetPasswordConfirm}
-              onChange={(e) => setResetPasswordConfirm(e.target.value)}
-              placeholder="再次输入新密码"
-              minLength={6}
-              required
-              className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            />
-          </div>
+          <PasswordFields />
         </form>
       </Modal>
 
       {/* Toggle active modal */}
       <Modal
         open={Boolean(toggleTarget)}
+        dismissible={!saving}
         onClose={() => !saving && setToggleTarget(null)}
         title={toggleTarget?.is_active ? '确认停用账号' : '确认启用账号'}
         footer={
@@ -527,9 +612,9 @@ export function AdminUsersPage() {
       >
         <p className="text-sm leading-relaxed text-slate-600">
           <strong className="font-semibold text-slate-900">{toggleTarget?.display_name}</strong>（{toggleTarget?.username}）
-          {toggleTarget?.is_active ? '停用后将无法登录。' : '启用后将可以登录。'}
+          {toggleTarget?.is_active ? '停用后所有会话立即失效，重新启用前无法登录，历史记录保留。' : '启用后将可以登录。'}
         </p>
       </Modal>
-    </div>
+    </PageFrame>
   )
 }

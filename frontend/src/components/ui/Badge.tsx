@@ -4,11 +4,11 @@ export type BadgeTone = 'slate' | 'blue' | 'emerald' | 'amber' | 'violet' | 'ros
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
   slate: 'bg-slate-100 text-slate-600 border-slate-200',
-  blue: 'bg-blue-50 text-blue-700 border-blue-200',
-  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  amber: 'bg-amber-50 text-amber-800 border-amber-300',
-  violet: 'bg-violet-50 text-violet-700 border-violet-300',
-  rose: 'bg-rose-50 text-rose-700 border-rose-300',
+  blue: 'bg-wl-soft text-wl-strong border-blue-200',
+  emerald: 'bg-emerald-50 text-wl-success border-emerald-200',
+  amber: 'bg-amber-50 text-wl-warning border-amber-200',
+  violet: 'bg-violet-50 text-violet-700 border-violet-200',
+  rose: 'bg-rose-50 text-wl-danger border-rose-200',
 }
 
 interface BadgeProps {

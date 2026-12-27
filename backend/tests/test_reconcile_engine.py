@@ -1,5 +1,15 @@
+import asyncio
+import json
+from datetime import date
 from decimal import Decimal
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+from app.core.database import Base
+from app.models import AppSetting, Employee, Submission, SubmissionImage, User
+from app.services.ocr import mock
 from app.services.ocr.schema import (
     DailyCellExtraction,
     DateColumnHeader,
@@ -10,6 +20,7 @@ from app.services.ocr.schema import (
     SheetHeaderExtraction,
     TextValueField,
 )
+from app.services.ocr_pipeline import run_image_ocr_pipeline
 from app.services.reconcile import (
     EditableDailyCellInput,
     EditableRecordInput,
@@ -22,6 +33,12 @@ from app.services.reconcile import (
     resolve_authoritative_quantity,
     revalidate_sheet_state,
 )
+from app.services.reconcile.employee_matcher import match_employee, suggest_employees
+from app.services.reconcile.sheet_parser import (
+    _rule_matches,
+    validate_safe_alias_pattern,
+)
+from app.services.serializers import serialize_record, serialize_submission_detail
 
 
 def _sample_master() -> MasterDataContext:
@@ -64,6 +81,205 @@ def _sample_master() -> MasterDataContext:
 
 def _flag_codes(flags) -> set[str]:
     return {f.code for f in flags}
+
+
+def test_safe_alias_patterns_and_fullwidth_digits():
+    for pattern in ("[abc", "(abc", r"(?=a)", r"(a)\1", "*a", "a**", "a{21}",
+                    "a++", "(?i)a", "(a{20}){20}", "a" * 129):
+        assert not validate_safe_alias_pattern(pattern)[0], pattern
+    assert _rule_matches("[abc", "literal [ABC")
+    assert _rule_matches("55-60支.*8-15cm.*鸵鸟毛贴边胶带", "５５-６０支 8-15CM 鸵鸟毛贴边胶带")
+    assert _rule_matches(r"^(a\+|[0-9]){2,3}\s\w[^b]+$", "A+２ xcc")
+    assert not _rule_matches("b", "a" * 500 + "b")
+    assert _rule_matches(r"\d+-\d+支", "５５-６０支")
+    assert _rule_matches(r"５５-\d+支", "55-60支")
+    assert _rule_matches(r"^\D+$", "撕片")
+    assert not _rule_matches(r"^\D+$", "123")
+    assert not _rule_matches(r"\S+", "   ")
+    assert _rule_matches(r"\W+", "--")
+    assert not _rule_matches(r"\W+", "abc")
+    assert _rule_matches(r"^[A-Z][\D]\S$", "a撕１")
+
+
+def test_alias_nfa_overlapping_repetitions():
+    from time import perf_counter
+
+    for pattern in ("a*" * 15 + "b", "[a-z]+" * 4 + "!", "(a+)+$", "(a|a)*b"):
+        assert validate_safe_alias_pattern(pattern) == (True, None)
+        start = perf_counter()
+        assert not _rule_matches(pattern, "a" * 499 + "#")
+        assert perf_counter() - start < 0.05, pattern
+
+
+def test_employee_suggestions_are_ranked_active_and_read_only():
+    roster = {
+        code: MasterEmployee(emp_code=code, name=f"员工{code}", workshop="甲", is_active=code != "501")
+        for code in ("806", "516", "506", "504", "503", "501", "999", "508")
+    }
+    for raw, code in (("5O6", "506"), ("5l6", "516"), ("S06", "506"), ("B06", "806"), ("５０６", "506")):
+        assert suggest_employees(raw, roster)[0] == {
+            "emp_code": code, "name": f"员工{code}", "workshop": "甲", "reason": "易混淆字符",
+        }
+    for raw, process in (("５０６车", "chemao"), ("5O6称", "chengmao"), ("5O6挑", "chengmao")):
+        candidates = suggest_employees(raw, roster)
+        assert candidates[0]["emp_code"] == "506"
+        assert all(s["process_type"] == process for s in candidates)
+    for raw in ("560", "56", "5006"):
+        assert "506" in {s["emp_code"] for s in suggest_employees(raw, roster)}
+    assert [s["emp_code"] for s in suggest_employees("507", roster, limit=10)] == ["503", "504", "506", "508"]
+    name, workshop, flags = match_employee("507", roster)
+    assert name == workshop == ""
+    suggestions = flags[0].meta["suggestions"]
+    assert [s["emp_code"] for s in suggestions] == ["503", "504", "506"]
+    assert all(s["reason"] == "1位偏差" for s in suggestions)
+
+    master = MasterDataContext(employees_by_code=roster)
+    sheet = RawSheetExtraction(rows=[
+        RowExtraction(row_seq=i, section="upper_main", emp_label_raw=label)
+        for i, label in enumerate(("5O4车", "507"), 1)
+    ])
+    result = reconcile_extracted_sheet(sheet, master)
+    live = revalidate_sheet_state(EditableSheetInput(records=[
+        EditableRecordInput(**rec.model_dump()) for rec in result.records
+    ]), master)
+    for records in (result.records, live.records):
+        invalid, unknown = records
+        assert invalid.staff_code == invalid.staff_name == invalid.workshop == ""
+        flag = next(f for f in invalid.flags if f.code == "INVALID_EMP_LABEL")
+        candidate = flag.meta["suggestions"][0]
+        assert flag.severity == "error" and candidate["emp_code"] == "504"
+        assert candidate["process_type"] == "chemao"
+        assert unknown.staff_code == "507" and unknown.staff_name == unknown.workshop == ""
+        flag = next(f for f in unknown.flags if f.code == "UNKNOWN_EMP_ID")
+        assert flag.meta["suggestions"] == suggestions
+
+
+def test_ocr_evidence_survives_manual_save_and_live_revalidation(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "OCR_PROVIDER", "mock")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    (tmp_path / "0018730.jpg").write_bytes(b"mock")
+    payload = mock._build_sample_0018730()
+    first = payload["rows"][0]
+    first["bbox_norm"] = [100, 200, 900, 260]
+    cell = first["daily_cells"][0]
+    cell["bbox_norm"] = [200, 210, 240, 250]
+    monkeypatch.setattr(mock, "_REAL_SAMPLES", [("0018730", payload)])
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(engine)
+    with Session() as db:
+        img = SubmissionImage(original_filename="0018730.jpg", orig_file_path="0018730.jpg",
+                              proc_file_path="0018730.jpg", ocr_status="pending")
+        sub = Submission(submission_no="TEST-003", work_date=date(2026, 12, 19), images=[img],
+                         uploader=User(username="test", display_name="测试", password_hash="unused"))
+        db.add(sub)
+        db.commit()
+        sid, iid = sub.id, img.id
+
+    asyncio.run(run_image_ocr_pipeline(iid, session_factory=Session))
+    with Session() as db:
+        sub = db.get_one(Submission, sid)
+        img = sub.images[0]
+        assert img.ocr_status == "completed", img.ocr_raw_json
+        rec = sub.records[0]
+        original = img.ocr_evidence_json, rec.ocr_evidence_json
+        sheet, row = map(json.loads, original)
+        assert sheet["document_confidence"] == 0.9 and sheet["bottom_total_altered"]
+        assert sheet["red_ink_candidates"][0]["numeric_value"] == 2.12
+        assert sheet["price_source"] == row["price_source"] == "red_ink"
+        assert Decimal(row["price_arbitration"]["selected"]) == Decimal("2.12")
+        assert row["price_arbitration"] == sheet["price_arbitration"]
+        assert row["bbox_image_rev"] == img.image_rev == 2
+        assert row["bbox_norm"] == first["bbox_norm"]
+        assert row["cell_bboxes"] == {str(cell["col_index"]): cell["bbox_norm"]}
+        assert row["confidence_breakdown"]["min_day_index"] == 5
+        assert row["confidence_breakdown"]["min_day_confidence"] == 0.82
+        img.ocr_raw_json = '{"document_confidence":0.1}'
+        rec.quantity, rec.quantity_source, rec.is_manually_edited = 207, "manual", True
+        db.commit()
+
+        # Draft detail runs revalidate_sheet_state against the edited values.
+        detail = serialize_submission_detail(db, sub)
+        assert detail.rule_change_notice is None
+        assert detail.images[0].ocr_evidence == sheet
+        assert detail.records[0].ocr_evidence == row
+        assert detail.records[0].quantity_source == "manual" and row["quantity_source"] == "row_total"
+        db.add(AppSetting(key="validation.ocr_low_confidence_threshold", value_json="0.9"))
+        db.commit()
+        assert serialize_submission_detail(db, sub).rule_change_notice
+        sub.remark = "再次保存"
+        db.commit()
+        assert serialize_submission_detail(db, sub).rule_change_notice is None
+        db.add(Employee(emp_code="503", name="新姓名"))
+        db.commit()
+        assert serialize_submission_detail(db, sub).rule_change_notice
+        assert (img.ocr_evidence_json, rec.ocr_evidence_json) == original
+        sub.status = "approved"
+        db.commit()
+        db.add(Employee(emp_code="504", name="另一员工"))
+        db.commit()
+        assert serialize_submission_detail(db, sub).rule_change_notice is None
+        sheet["price_arbitration"]["api_key"] = "secret-marker"
+        row["confidence_breakdown"]["raw"] = {"api_key": "secret-marker"}
+        img.ocr_evidence_json = json.dumps(sheet)
+        rec.ocr_evidence_json = json.dumps({
+            **row, "bbox_image_rev": True, "bbox_norm": [True, 0, 10, 10],
+            "cell_bboxes": {**row["cell_bboxes"], "bad": cell["bbox_norm"], "10": [2, 0, 1, 1]},
+        })
+        clean = serialize_record(rec).ocr_evidence
+        assert "bbox_image_rev" not in clean
+        assert "bbox_norm" not in clean and clean["cell_bboxes"] == row["cell_bboxes"]
+        assert "secret-marker" not in serialize_submission_detail(db, sub).model_dump_json()
+        # 旧记录没有独立证据，只能按工序回放图片级价格候选。
+        for record in sub.records:
+            record.ocr_evidence_json = None
+        replay = serialize_submission_detail(db, sub)
+        assert {r.process_type for r in replay.records} == {"main", "chemao", "chengmao"}
+        for record in replay.records:
+            evidence = record.ocr_evidence
+            assert evidence["document_confidence"] == sheet["document_confidence"]
+            if record.process_type == "main":
+                assert evidence["red_ink_candidates"] == sheet["red_ink_candidates"]
+                assert evidence["price_arbitration"]["applicable_candidates"]
+            else:
+                assert not {"red_ink_candidates", "price_source", "price_arbitration"}.intersection(evidence)
+        img.ocr_status = "pending"
+        assert img.ocr_evidence_json is None
+
+
+def test_duplicate_sheet_references_are_scoped_for_live_and_approved_details():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with sessionmaker(engine)() as db:
+        owner = User(username="owner", display_name="财务", password_hash="unused")
+        other = User(username="other", display_name="其他", password_hash="unused")
+        current, own, hidden = [
+            Submission(submission_no=no, work_date=date(2026, 12, 19), uploader=user, images=[
+                SubmissionImage(original_filename="a.jpg", orig_file_path="a.jpg", proc_file_path="p.jpg",
+                                sheet_no="0018999", ocr_status="completed")
+            ]) for no, user in [("CURRENT", owner), ("OWN", owner), ("SECRET", other)]
+        ]
+        db.add_all([current, own, hidden])
+        db.commit()
+        for status in ("draft", "approved"):
+            current.status = status
+            admin = serialize_submission_detail(db, current)
+            duplicate = next(f for f in admin.images[0].flags if f.code == "DUPLICATE_SHEET_NO")
+            refs = {r["submission_no"]: r for r in duplicate.meta["existing_submissions"]}
+            assert refs["OWN"] == {"id": own.id, "submission_no": "OWN", "work_date": "2026-12-19",
+                                   "status": "draft", "uploader_id": owner.id, "can_view": True}
+            assert refs["SECRET"]["id"] == hidden.id
+            finance = serialize_submission_detail(db, current, finance_id=owner.id)
+            assert "SECRET" not in finance.model_dump_json()
+            for flags in (finance.images[0].flags, finance.validation.sheet_issues[str(current.images[0].id)]):
+                filtered = next(f for f in flags if f.code == "DUPLICATE_SHEET_NO")
+                assert sorted(filtered.meta["existing_submissions"], key=lambda r: r["can_view"]) == [
+                    {"can_view": False}, refs["OWN"],
+                ]
+            # 旧审批快照还会将其他批次号拼进提示语。
+            duplicate.message = "重复（OWN、SECRET）"
+            duplicate.meta["existing_submissions"] = ["OWN", "SECRET"]
+            current.images[0].sheet_flags_json = json.dumps([duplicate.model_dump()])
 
 
 def test_sample_0018537_reconciliation():
@@ -227,6 +443,8 @@ def test_sample_0018537_reconciliation():
     for lbl in ("516车", "526车", "506车"):
         assert by_label[lbl].process_type == "chemao"
         assert by_label[lbl].unit_price == Decimal("0.57")
+        candidates = by_label[lbl].ocr_evidence["price_arbitration"]["applicable_candidates"]
+        assert [c["numeric_value"] for c in candidates] == [0.57]
         assert "PRICE_INFERRED_BY_PROCESS" not in _flag_codes(by_label[lbl].flags)
 
     assert by_label["504称"].process_type == "chengmao"
@@ -514,13 +732,24 @@ def test_green_sheet_auto_verified_and_duplicate_and_price_conflict():
     conflict_ext = green_ext.model_copy(
         update={
             "red_ink_candidates": [
-                RedInkCandidate(text_raw="2.25", numeric_value=2.25, zone="header_or_title", confidence=0.98)
+                RedInkCandidate(text_raw="2.25", numeric_value=2.25, zone="header_or_title", confidence=0.98),
+                RedInkCandidate(text_raw="18", numeric_value=18, zone="spec_or_other"),
+                RedInkCandidate(text_raw="999", numeric_value=999, zone="in_grid"),
+                RedInkCandidate(text_raw="0", numeric_value=0, zone="in_grid"),
+                RedInkCandidate(text_raw="0.6", numeric_value=0.6, zone="bottom_process"),
             ]
         }
     )
     conflict = reconcile_extracted_sheet(conflict_ext, master_dup)
     assert "DUPLICATE_SHEET_NO" in _flag_codes(conflict.sheet_flags)
     rec0 = conflict.records[0]
+    for evidence in (conflict.ocr_evidence, rec0.ocr_evidence):
+        valid, spec, abnormal, zero, other = evidence["red_ink_candidates"]
+        assert valid["applicable"] is True and valid["exclude_reason"] is None
+        assert all(c["applicable"] is False and c["exclude_reason"] for c in (spec, abnormal, zero, other))
+        assert spec["exclude_reason"] == "规格区数字已排除"
+        assert other["exclude_reason"] == "非当前工序"
+        assert evidence["price_arbitration"]["applicable_candidates"] == [valid]
     assert "DUPLICATE_ENTRY" in _flag_codes(rec0.flags)
     pc_flags = [f for f in rec0.flags if f.code == "PRICE_CONFLICT"]
     assert len(pc_flags) == 1

@@ -136,7 +136,18 @@ def test_admin_review_and_reopen_reject_stale_version(test_env):
     )
     assert up.status_code == 200, up.text
 
-    submitted = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=f1_h)
+    # Upload responds before OCR commits; its version cannot overwrite the new rows.
+    stale = client.put(
+        f"/api/finance/submissions/{sub_id}",
+        json={"version": up.json()["version"], "records": [], "deleted_record_ids": []},
+        headers=f1_h,
+    )
+    assert stale.status_code == 409
+
+    detail = client.get(f"/api/finance/submissions/{sub_id}", headers=f1_h).json()
+    submitted = client.post(
+        f"/api/finance/submissions/{sub_id}/submit", json={"version": detail["version"]}, headers=f1_h
+    )
     assert submitted.status_code == 200, submitted.text
     cur_ver = submitted.json()["version"]
 
@@ -151,7 +162,12 @@ def test_admin_review_and_reopen_reject_stale_version(test_env):
     # Correct review version -> 200 and increments version
     ok_review = client.post(
         f"/api/admin/submissions/{sub_id}/review",
-        json={"action": "approve", "review_comment": "ok", "version": cur_ver},
+        json={
+            "action": "approve",
+            "review_comment": "ok",
+            "version": cur_ver,
+            "risk_acknowledgements": ["ROW_SUM_MISMATCH", "WORKLOAD_HIGH_WARNING"],
+        },
         headers=admin_h,
     )
     assert ok_review.status_code == 200, ok_review.text

@@ -1,22 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Download,
   FileSpreadsheet,
-  Loader2,
-  RotateCcw,
-  Search,
   X,
 } from 'lucide-react'
-import { ApiError } from '../../api/client'
-import { adminApi } from '../../api/endpoints'
+import { translateError } from '../../api/client'
+import { adminApi, confirmMockExport, formatExportReceipt } from '../../api/endpoints'
 import type {
   AdminStats,
   AdminSubmissionListItem,
@@ -25,12 +20,14 @@ import type {
   StatusCounts,
   User,
 } from '../../api/types'
+import { PageFrame } from '../../components/layout/PageFrame'
 import { Badge } from '../../components/ui/Badge'
+import { BackupPanel } from '../../components/admin/BackupPanel'
+import { OnboardingCard } from '../../components/admin/OnboardingCard'
 import { Button } from '../../components/ui/Button'
 import { EmptyState } from '../../components/ui/EmptyState'
 import { Modal } from '../../components/ui/Modal'
 import { useToast } from '../../components/ui/Toast'
-import { TriageSummaryText } from '../../components/ui/TriageSummaryText'
 import { useAuth } from '../../stores/auth'
 import {
   EMPTY,
@@ -44,13 +41,20 @@ import {
   formatWorkDate,
   hoursSince,
   STATUS_META,
-  todayIsoDate,
 } from '../../utils/format'
 import { clearRecentlyReviewed, readRecentlyReviewed } from '../../utils/recentlyReviewed'
 import {
+  applyOverviewPreset,
+  clearFilterKey,
+  getActiveFilterChips,
+  resetAdminFilters,
+  SORT_LABELS,
+  type OverviewPreset,
   buildAdminFilterParams,
   buildAdminListSearch,
   parseAdminListSearch,
+  saveListPosition,
+  takeListPosition,
   type AdminListFilterState,
 } from '../../utils/reviewFilters'
 
@@ -58,18 +62,14 @@ const PAGE_SIZE = 20
 
 const STATUS_TABS: { key: string; label: string; countKey: keyof StatusCounts }[] = [
   { key: 'all', label: '全部', countKey: 'all' },
-  { key: 'pending_review', label: '待复核', countKey: 'pending_review' },
+  { key: 'pending_review', label: '待审核', countKey: 'pending_review' },
   { key: 'approved', label: '已通过', countKey: 'approved' },
   { key: 'rejected', label: '已退回', countKey: 'rejected' },
 ]
 
-const SORT_OPTIONS: { value: string; label: string }[] = [
-  { value: 'submitted_at', label: '提交时间' },
-  { value: 'work_date', label: '记账日期' },
-  { value: 'reviewed_at', label: '复核时间' },
-  { value: 'created_at', label: '创建时间' },
-  { value: 'updated_at', label: '更新时间' },
-]
+const control = 'h-9 max-w-full rounded-md border border-slate-300 bg-white px-2 text-sm text-slate-700'
+// Auth keeps this callback stable across detail routes, but replaces it on account changes.
+const lastWorkload = new WeakMap<ReturnType<typeof useAuth>['refreshBadgeCount'], number>()
 
 const METRICS_RANGE_KEY = 'admin.metrics.range'
 type MetricsRange = MetricsOverviewOut['range']
@@ -186,9 +186,9 @@ function QualityMetrics({ quality, throughput }: Pick<MetricsOverviewOut, 'quali
     <>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Metric label="人工修正率" value={formatPercent(quality.manual_edit_rate)} />
-        <Metric label="低置信率" value={formatPercent(quality.low_confidence_rate)} />
+        <Metric label="识别结果不确定占比" value={formatPercent(quality.low_confidence_rate)} />
         <Metric label="退回率" value={formatPercent(quality.rejection_rate)} />
-        <Metric label="平均复核" value={formatWait(quality.avg_review_hours)} />
+        <Metric label="平均审核" value={formatWait(quality.avg_review_hours)} />
       </dl>
       <div className="mt-3 grid gap-5 border-t border-slate-100 pt-3 text-xs text-slate-700 tabular-nums sm:grid-cols-[2fr_3fr]">
         {uploaders.length === 0 && reviewers.length === 0 && (
@@ -227,14 +227,21 @@ function QualityMetrics({ quality, throughput }: Pick<MetricsOverviewOut, 'quali
   )
 }
 
-function MetricsOverview() {
+function Retry({ onClick }: { onClick: () => void }) {
+  return <button type="button" className="ml-2 cursor-pointer text-xs text-blue-700 underline" onClick={onClick}>重试</button>
+}
+
+function MetricsOverview({ stats, onFailed }: { stats: AdminStats | null; onFailed: () => void }) {
   const { showToast } = useToast()
+  const [expanded, setExpanded] = useState(false)
   const [range, setRange] = useState(readMetricsRange)
+  const [attempt, setAttempt] = useState(0)
   const [metrics, setMetrics] = useState<MetricsOverviewOut | null>(null)
   const [loading, setLoading] = useState(true)
   const reqSeq = useRef(0)
 
   useEffect(() => {
+    if (!expanded) return
     const seq = ++reqSeq.current
     const loadMetrics = async () => {
       setLoading(true)
@@ -245,14 +252,14 @@ function MetricsOverview() {
       } catch (err) {
         if (seq !== reqSeq.current) return
         setMetrics(null)
-        showToast(err instanceof ApiError ? err.message : '加载统计失败', 'error')
+        showToast(translateError(err), 'error')
       } finally {
         if (seq === reqSeq.current) setLoading(false)
       }
     }
     void loadMetrics()
     return () => { reqSeq.current++ }
-  }, [range, showToast])
+  }, [range, showToast, attempt, expanded])
 
   const selectRange = (value: MetricsRange) => {
     setRange(value)
@@ -263,11 +270,22 @@ function MetricsOverview() {
     }
   }
   const pending = (
-    <p className="py-6 text-center text-xs text-slate-500">{loading ? '加载中…' : '加载统计失败'}</p>
+    <p className="py-6 text-center text-xs text-slate-500">{loading ? '加载中…' : <>— 统计加载失败<Retry onClick={() => setAttempt(n => n + 1)} /></>}</p>
   )
 
-  return (
-    <div className="mb-4 grid gap-4 lg:grid-cols-[3fr_2fr]">
+  const current = metrics?.range === range ? metrics : null
+  const header = (
+      <div className="flex items-center">
+          <button type="button" aria-expanded={expanded} aria-controls="ocr-diagnostics"
+            onClick={() => setExpanded(!expanded)}
+            className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600 tabular-nums hover:border-slate-400">
+            <span className="shrink-0">{expanded ? '收起' : '展开'}诊断</span>
+            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+      </div>
+  )
+  const diagnostics = (
+    <div className="grid gap-4 pb-4 lg:grid-cols-[3fr_2fr]">
       <section className="min-w-0 rounded-lg border border-slate-200 bg-white p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900">识别用量</h2>
@@ -287,57 +305,166 @@ function MetricsOverview() {
             ))}
           </div>
         </div>
-        {metrics?.range === range ? <UsageMetrics usage={metrics.usage} /> : pending}
+        {current ? <UsageMetrics usage={current.usage} /> : pending}
       </section>
       <section className="min-w-0 rounded-lg border border-slate-200 bg-white p-4">
         <h2 className="mb-3 flex h-8 items-center text-sm font-semibold text-slate-900">质量与吞吐</h2>
-        {metrics?.range === range ? (
-          <QualityMetrics quality={metrics.quality} throughput={metrics.throughput} />
-        ) : pending}
+        {current ? <QualityMetrics quality={current.quality} throughput={current.throughput} /> : pending}
       </section>
     </div>
+  )
+  return (
+    <>
+      {header}
+      <div id="ocr-diagnostics" inert={!expanded}
+        className={`grid transition-[grid-template-rows] duration-200 motion-reduce:transition-none ${expanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
+        <div className="overflow-hidden">
+          <div className="flex flex-wrap items-center gap-2 py-3 text-slate-700">
+            <strong>识别失败图片总数：{formatNumber(stats?.ocr_failed_images)} 张</strong>
+            <span className="text-xs">含草稿图片，与已提交工单列表口径不同</span>
+            <Button variant="outline" onClick={onFailed}>筛选已提交含识别失败工单</Button>
+          </div>
+          {diagnostics}
+        </div>
+      </div>
+    </>
+  )
+}
+
+function RecentDrawer({ userId }: { userId: number }) {
+  const { search, key } = useLocation()
+  const dialog = useRef<HTMLDialogElement>(null)
+  const clearDialog = useRef<HTMLDialogElement>(null)
+  const [recent, setRecent] = useState(() => readRecentlyReviewed(userId))
+  return (
+    <>
+      <Button size="sm" variant="outline" className="ml-auto" aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>
+        本次已审 ({recent.length})
+      </Button>
+      <dialog ref={dialog} aria-labelledby="recent-title" onClick={e => {
+        if (e.target === e.currentTarget) dialog.current?.close()
+      }} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-none w-sm max-w-full bg-white text-xs text-slate-700 shadow-xl backdrop:bg-slate-900/20">
+        <div className="min-h-full">
+          <header className="sticky top-0 flex items-center gap-2 border-b border-slate-200 bg-white p-4">
+            <h2 id="recent-title" className="mr-auto text-sm font-semibold">本次已审 ({recent.length})</h2>
+            <Button size="xs" variant="ghost" disabled={!recent.length} onClick={() => clearDialog.current?.showModal()}>清空</Button>
+            <Button size="xs" variant="ghost" aria-label="关闭已审抽屉" onClick={() => dialog.current?.close()}><X size={16} /></Button>
+          </header>
+          {!recent.length && <EmptyState title="本次还没有审核记录" />}
+          <ul className="divide-y divide-slate-100 tabular-nums">
+            {recent.map(entry => {
+              const to = `/admin/submissions/${entry.id}`
+              const meta = STATUS_META[entry.action === 'approve' ? 'approved' : entry.action === 'reject' ? 'rejected' : 'pending_review']
+              return (
+                <li key={entry.id} className="space-y-2 p-4">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-mono">{entry.submission_no}</span>
+                    <Badge tone={meta.tone}>{entry.action === 'reopen' ? '已撤销重开' : meta.label}</Badge>
+                    <strong className="ml-auto">{formatMoney(entry.totalAmount)}</strong>
+                  </div>
+                  <p className="wrap-anywhere">上传人 {entry.uploaderName || EMPTY} · 记账日期 {formatWorkDate(entry.workDate, 'full')}</p>
+                  <div className="flex items-center gap-3 text-blue-700">
+                    <time dateTime={entry.at} className="mr-auto text-slate-500">{formatDateTime(entry.at)}</time>
+                    <Link to={to} state={{ fromSearch: search, fromKey: key }} onClick={() => saveListPosition(userId, `admin:${key}`, window.scrollY, entry.id)} className="hover:underline">查看</Link>
+                    {entry.action !== 'reopen' && <Link to={to} state={{ fromSearch: search, fromKey: key, openReopen: true }} onClick={() => saveListPosition(userId, `admin:${key}`, window.scrollY, entry.id)} className="hover:underline">撤销重开</Link>}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      </dialog>
+      <dialog ref={clearDialog} aria-labelledby="clear-recent-title" className="m-auto max-w-sm rounded-[10px] p-5 text-sm backdrop:bg-slate-900/30">
+        <h2 id="clear-recent-title" className="mb-2 text-base font-semibold">确认清空本次已审列表？</h2>
+        仅移除本账号本次已审的 {recent.length} 条快捷记录，不会删除工单或改变审核结果。
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => clearDialog.current?.close()}>取消</Button>
+          <Button variant="danger" onClick={() => {
+            clearRecentlyReviewed(userId)
+            clearDialog.current?.close()
+            setRecent([])
+          }}>确认清空</Button>
+        </div>
+      </dialog>
+    </>
   )
 }
 
 export function AdminSubmissionsPage() {
+  const [params, setParams] = useSearchParams()
+  const location = useLocation()
+  const { user } = useAuth()
+  if (!location.search) {
+    return <Navigate replace to={location.state ? '?status=all' : '?status=pending_review'} state={location.state} />
+  }
+  const scope = params.get('export_scope')
+  if (scope && scope !== 'due' && scope !== 'stale' && !parseAdminListSearch(params).export_stale_only) {
+    return (
+      <p role="alert" className="p-6 text-sm">
+        无法识别导出范围，未加载列表。
+        <Button variant="outline" onClick={() => {
+          const next = new URLSearchParams(params)
+          next.delete('export_scope')
+          next.delete('page')
+          setParams(next.size ? next : { status: 'all' })
+        }}>清除导出筛选</Button>
+      </p>
+    )
+  }
+  const field = params.get('date_field')
+  if (field && field !== 'work_date' && field !== 'submitted_at') {
+    return (
+      <p role="alert" className="p-6 text-sm">
+        当前接口不支持此日期维度，未加载列表。
+        <Button variant="outline" size="sm" onClick={() => {
+          const next = new URLSearchParams(params)
+          for (const key of ['date_field', 'date_from', 'date_to', 'page']) next.delete(key)
+          setParams(next.size ? next : { status: 'all' })
+        }}>清除日期筛选</Button>
+      </p>
+    )
+  }
+  return <SubmissionsList key={user?.id} />
+}
+
+function SubmissionsList() {
   const { showToast } = useToast()
-  const { refreshBadgeCount } = useAuth()
+  const { refreshBadgeCount, refreshUser, user } = useAuth()
   const location = useLocation()
   const navigate = useNavigate()
-  const highlightId = (location.state as { highlightId?: number } | null)?.highlightId
+  const [highlightId, setHighlightId] = useState<number>()
+  const [moved, setMoved] = useState<{ id: number; message: string }>()
+  const restoredKey = useRef<string | null>(null)
   const [searchParams, setSearchParams] = useSearchParams()
 
   const filters = useMemo(() => parseAdminListSearch(searchParams), [searchParams])
+  const query = useMemo(() => buildAdminFilterParams(filters), [filters])
 
   const [keywordInput, setKeywordInput] = useState(filters.keyword)
   useEffect(() => {
     setKeywordInput(filters.keyword)
   }, [filters.keyword])
 
-  const [stats, setStats] = useState<AdminStats>({
-    pending_review: 0,
-    oldest_pending_hours: null,
-    ocr_failed_images: 0,
-    today_submitted: 0,
-    approved: 0,
-    rejected: 0,
-  })
-  const [statusCounts, setStatusCounts] = useState<StatusCounts>({
-    all: 0,
-    draft: 0,
-    pending_review: 0,
-    approved: 0,
-    rejected: 0,
-  })
+  const [starting, setStarting] = useState(false)
+  const [more, setMore] = useState(false)
+  const statsSeq = useRef(0)
+  const expectedCount = useRef<number | null>(null)
+  const [revision, setRevision] = useState(0)
+  const refresh = () => setRevision(n => n + 1)
+  const [stats, setStats] = useState<AdminStats | null>(null)
+  const [statsFailed, setStatsFailed] = useState(false)
+  const [usersFailed, setUsersFailed] = useState(false)
+  const [statusCounts, setStatusCounts] = useState<StatusCounts | null>(null)
   const [uploaders, setUploaders] = useState<User[]>([])
 
-  const [recent, setRecent] = useState(readRecentlyReviewed)
-  const [recentOpen, setRecentOpen] = useState(true)
-
   const reqSeq = useRef(0)
-  const [loading, setLoading] = useState(true)
+  const [loadedFilters, setLoadedFilters] = useState<AdminListFilterState | null>(null)
+  const [fetching, setFetching] = useState(true)
+  const loading = fetching || loadedFilters !== filters
   const [items, setItems] = useState<AdminSubmissionListItem[]>([])
-  const [total, setTotal] = useState(0)
+  const [total, setTotal] = useState<number | null>(null)
+  const approvedCount = !statusCounts || loading ? null :
+    filters.status === 'all' || filters.status === 'approved' ? statusCounts.approved : 0
 
   // Export state
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
@@ -350,7 +477,9 @@ export function AdminSubmissionsPage() {
 
   const updateFilters = useCallback(
     (patch: Partial<AdminListFilterState>, options: { replace?: boolean } = {}) => {
-      setSearchParams(buildAdminListSearch({ ...filters, ...patch }), options)
+      const next = buildAdminListSearch({ ...filters, ...patch })
+      if (!next.size) next.set('status', 'all')
+      setSearchParams(next, options)
     },
     [filters, setSearchParams],
   )
@@ -365,31 +494,58 @@ export function AdminSubmissionsPage() {
     return () => window.clearTimeout(t)
   }, [keywordInput, filters.keyword, updateFilters])
 
-  const loadStatsAndUsers = useCallback(async () => {
+  const loadStats = useCallback(async () => {
+    const seq = ++statsSeq.current
+    setStatsFailed(false)
     try {
-      const [s, u] = await Promise.all([adminApi.getStats(), adminApi.listUsers('finance')])
-      setStats(s)
-      setUploaders(u)
-    } catch {
-      // Ignore secondary errors
+      const next = await adminApi.getStats()
+      if (seq !== statsSeq.current) return
+      setStats(next)
+      const workload = next.pending_review + next.export_due_count
+      if (workload === 0 && (lastWorkload.get(refreshBadgeCount) ?? 0) > 0) {
+        showToast('待审核和待导出都已处理完毕', 'success')
+      }
+      lastWorkload.set(refreshBadgeCount, workload)
+    } catch (err) {
+      if (seq !== statsSeq.current) return
+      setStats(null)
+      setStatsFailed(true)
+      showToast(translateError(err), 'error')
     }
-  }, [])
+  }, [refreshBadgeCount, showToast])
 
-  const loadList = useCallback(async (silent = false) => {
+  const loadUsers = useCallback(async () => {
+    setUsersFailed(false)
+    try {
+      setUploaders(await adminApi.listUsers('finance'))
+    } catch (err) {
+      setUsersFailed(true)
+      showToast(translateError(err), 'error')
+    }
+  }, [showToast])
+
+  const loadList = useCallback(async () => {
     const seq = ++reqSeq.current
-    if (!silent) setLoading(true)
+    const expected = expectedCount.current
+    expectedCount.current = null
+    setFetching(true)
     try {
       const res = await adminApi.listSubmissions({
-        ...buildAdminFilterParams(filters),
-        sort: filters.sort,
-        order: filters.order,
+        ...query,
         page: filters.page,
         page_size: PAGE_SIZE,
       })
       if (seq !== reqSeq.current) return
+      if (expected !== null && expected !== res.total) {
+        showToast('工单数量有变化，列表已更新', 'info')
+        void loadStats()
+        void refreshBadgeCount()
+      }
       const lastPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE))
       if (filters.page > lastPage) {
-        updateFilters({ page: lastPage }, { replace: true })
+        const next = new URLSearchParams(location.search)
+        next.set('page', String(lastPage))
+        setSearchParams(next, { replace: true, state: { ...location.state, fromKey: location.state?.fromKey ?? location.key } })
         return
       }
       setItems(res.items)
@@ -397,76 +553,98 @@ export function AdminSubmissionsPage() {
       setStatusCounts(res.status_counts)
     } catch (err) {
       if (seq !== reqSeq.current) return
-      if (!silent) {
-        setItems([])
-        setTotal(0)
-      }
-      showToast(err instanceof ApiError ? err.message : '加载审核列表失败', 'error')
+      setItems([])
+      setTotal(null)
+      setStatusCounts(null)
+      showToast(translateError(err), 'error')
     } finally {
-      if (seq === reqSeq.current) setLoading(false)
+      if (seq === reqSeq.current) {
+        setLoadedFilters(filters)
+        setFetching(false)
+      }
     }
-  }, [filters, showToast, updateFilters])
+  }, [filters, query, showToast, location, setSearchParams, loadStats, refreshBadgeCount])
 
   useEffect(() => {
-    void loadStatsAndUsers()
+    void loadUsers()
     void refreshBadgeCount()
-  }, [loadStatsAndUsers, refreshBadgeCount])
+  }, [loadUsers, refreshBadgeCount])
 
   useEffect(() => {
+    setExportConfirmFormat(null)
+    setRowExportConfirmItem(null)
     void loadList()
-    return () => { reqSeq.current++ }
-  }, [loadList])
+    void loadStats()
+    return () => { reqSeq.current++; statsSeq.current++ }
+  }, [loadList, loadStats, revision])
 
   useEffect(() => {
-    if (!highlightId || loading) return
-    const clearHighlight = () => {
-      navigate(location.pathname + location.search, { replace: true, state: null })
-    }
-    if (!items.some((item) => item.id === highlightId)) {
-      clearHighlight()
+    if (!user || loading || total === null || restoredKey.current === location.key) return
+    restoredKey.current = location.key
+    setMoved(undefined)
+    setHighlightId(undefined)
+    const state = location.state?.returnUserId === user.id ? location.state : null
+    const direct = takeListPosition(user.id, `admin:${location.key}`)
+    const saved = direct ?? (location.state?.fromKey && takeListPosition(user.id, `admin:${location.state.fromKey}`))
+    const id = direct?.targetId ?? state?.returnTargetId ?? saved?.targetId
+    if (!id) return
+    if (saved) window.scrollTo(0, saved.scrollY)
+    const row = document.getElementById(`submission-${id}`)
+    if (row) {
+      setHighlightId(id)
+      const rect = row.getBoundingClientRect()
+      if (!saved || rect.bottom < 56 || rect.top >= window.innerHeight) row.scrollIntoView({ block: 'center' })
       return
     }
-    const timer = window.setTimeout(clearHighlight, 2000)
+    const recent = readRecentlyReviewed(user.id).find(entry => entry.id === id)
+    const receipt = direct ? null : state
+    const action = receipt?.returnOutcome ?? recent?.action
+    const number = receipt?.returnNumber ?? recent?.submission_no ?? `#${id}`
+    const result = action === 'approve' ? '已审核通过' : action === 'reject' ? '已退回财务修改' : action === 'reopen' ? '已撤销重开，回到待审核状态' : ''
+    const destination = filters.status === 'pending_review' && (action === 'approve' || action === 'reject')
+      ? '并移出待审核队列' : result ? '，不在当前页' : '不在当前页'
+    setMoved({ id, message: `工单 ${number} ${result}${destination}。` })
+  }, [user, loading, total, location, filters.status])
+
+  useEffect(() => {
+    if (!highlightId) return
+    const timer = window.setTimeout(() => setHighlightId(undefined), 2000)
     return () => window.clearTimeout(timer)
-  }, [highlightId, loading, items, location.pathname, location.search, navigate])
+  }, [highlightId])
 
   const handleReset = () => {
     setKeywordInput('')
-    setSearchParams(new URLSearchParams())
+    updateFilters(resetAdminFilters())
   }
 
   const executeExportFiltered = async (format: ExportFormat, includeNonApproved: boolean) => {
-    const seq = reqSeq.current
     setExportingFormat(format)
     try {
-      await adminApi.exportFiltered(buildAdminFilterParams(filters), format, includeNonApproved)
-      showToast(format === 'xlsx' ? '已开始导出 Excel' : '已开始导出 CSV', 'success')
-      if (seq === reqSeq.current) void loadList(true)
+      if (user?.is_mock_mode && !confirmMockExport()) return
+      const receipt = await adminApi.exportFiltered(query, format, includeNonApproved, user?.is_mock_mode || undefined, refreshUser)
+      showToast(formatExportReceipt(receipt), 'success', { duration: 6000 })
+      refresh()
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
+      showToast(translateError(err), 'error')
     } finally {
       setExportingFormat(null)
     }
   }
 
   const handleExportFilteredClick = (format: ExportFormat) => {
-    if (filters.status !== 'approved') {
-      setExportIncludeNonApproved(filters.status !== 'all')
-      setExportConfirmFormat(format)
-      return
-    }
-    void executeExportFiltered(format, false)
+    setExportIncludeNonApproved(false)
+    setExportConfirmFormat(format)
   }
 
   const executeExportSingle = async (item: AdminSubmissionListItem, includeNonApproved: boolean) => {
-    const seq = reqSeq.current
     setExportingRowId(item.id)
     try {
-      await adminApi.exportSingle(item.id, 'xlsx', item.submission_no, includeNonApproved)
-      showToast('已开始导出 Excel', 'success')
-      if (seq === reqSeq.current) void loadList(true)
+      if (user?.is_mock_mode && !confirmMockExport()) return
+      const receipt = await adminApi.exportSubmission(item.id, 'xlsx', item.submission_no, includeNonApproved, user?.is_mock_mode || undefined, refreshUser)
+      showToast(formatExportReceipt(receipt), 'success', { duration: 6000 })
+      refresh()
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
+      showToast(translateError(err), 'error')
     } finally {
       setExportingRowId(null)
     }
@@ -480,164 +658,129 @@ export function AdminSubmissionsPage() {
     void executeExportSingle(item, false)
   }
 
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
-  const today = todayIsoDate()
-  const linkState = { fromSearch: location.search }
-  const submittedDates = filters.date_field === 'submitted_at'
-  const statusOnly = !filters.has_ocr_failed && !filters.date_from && !filters.date_to
-  const segments = [
-    {
-      key: 'pending_review',
-      label: '待复核',
-      value: `${formatNumber(stats.pending_review)} 单`,
-      active: statusOnly && filters.status === 'pending_review',
-    },
-    {
-      key: 'today',
-      label: '今日提交',
-      value: formatNumber(stats.today_submitted),
-      active: submittedDates && filters.date_from === today && filters.date_to === today &&
-        filters.status === 'all' && !filters.has_ocr_failed,
-    },
-    {
-      key: 'rejected',
-      label: '退回待修改',
-      value: formatNumber(stats.rejected),
-      active: statusOnly && filters.status === 'rejected',
-    },
-    {
-      key: 'failed',
-      label: '识别失败',
-      value: `${formatNumber(stats.ocr_failed_images)} 张`,
-      active: filters.has_ocr_failed,
-    },
-  ] as const
+  const totalPages = Math.max(1, Math.ceil((total ?? 0) / PAGE_SIZE))
+  const linkState = { fromSearch: location.search, fromKey: location.key }
+  function remember(id: number) {
+    if (user) saveListPosition(user.id, `admin:${location.key}`, window.scrollY, id)
+  }
+  const submittedDates = loadedFilters?.date_field === 'submitted_at'
+  const chips = getActiveFilterChips(filters, uploaders.find(u => String(u.id) === filters.uploader_id)?.display_name)
+  const pending = filters.status === 'pending_review'
+  const rejected = filters.status === 'rejected'
+  const pendingClear = pending && chips.every(c => ['status', 'date_field', 'sort', 'order'].includes(c.key))
+  const busy = starting || loading || exportingFormat !== null || exportingRowId !== null || keywordInput.trim() !== filters.keyword
+  const exportLabel = filters.export_scope === 'stale' ? '重新导出' : filters.export_scope || filters.status === 'approved'
+    ? '导出工资表' : `导出已通过（${formatNumber(approvedCount)} 单）`
+  const segments = stats ? [
+    ['pending_review', '待审核', stats.pending_review, `最久等待 ${formatWait(stats.oldest_pending_hours)}`],
+    ['due', '待导出', stats.export_due_count, '全日期 · 已通过'],
+    ['rejected', '已退回', stats.rejected, '等待财务修改'],
+    ['today_submitted', '今日提交', stats.today_submitted, `按提交日 ${stats.business_date}`],
+  ] as const : []
 
-  const handleKpiClick = ({ key, active }: typeof segments[number]) => {
-    const todayOnly = !active && key === 'today'
-    updateFilters({
-      status: !active && (key === 'pending_review' || key === 'rejected') ? key : 'all',
-      date_field: todayOnly ? 'submitted_at' : 'work_date',
-      date_from: todayOnly ? today : '',
-      date_to: todayOnly ? today : '',
-      has_ocr_failed: !active && key === 'failed',
-      page: 1,
-    })
+  async function openFirst() {
+    const seq = reqSeq.current
+    setStarting(true)
+    try {
+      const id = pending ? (await adminApi.getNextPending(query)).submission_id : items[0].id
+      if (seq !== reqSeq.current) return
+      if (id == null) {
+        showToast('待审队列有变化，正在刷新列表', 'info')
+        refresh()
+        return
+      }
+      remember(id)
+      navigate(`/admin/submissions/${id}`, { state: linkState })
+    } catch (err) {
+      if (seq === reqSeq.current) showToast(translateError(err), 'error')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  function selectOverview(preset: OverviewPreset, expected: number | null = null) {
+    const next = applyOverviewPreset(filters, preset, stats?.business_date ?? '')
+    setKeywordInput('')
+    expectedCount.current = expected
+    if (buildAdminListSearch(next).toString() === searchParams.toString()) refresh()
+    else updateFilters(next)
   }
 
   return (
-    <div className="mx-auto max-w-[1440px] px-6 py-6">
-      <h1 className="mb-4 text-lg font-semibold text-slate-900">审核总览</h1>
-
-      <div className="mb-4 grid grid-cols-2 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-4">
-        {segments.map((segment) => (
-          <button
-            key={segment.key}
-            type="button"
-            onClick={() => handleKpiClick(segment)}
-            aria-pressed={segment.active}
-            className={`flex cursor-pointer flex-wrap items-baseline gap-x-2 px-4 py-3 text-left text-sm text-slate-600 transition-colors first:rounded-l-lg last:rounded-r-lg ${
-              segment.active ? 'bg-blue-50 text-blue-700' : 'hover:bg-slate-50'
-            }`}
-          >
-            <span>{segment.label}</span>
-            <strong className="text-lg font-semibold tabular-nums">{segment.value}</strong>
-            {segment.key === 'failed' && <span className="text-xs text-slate-500">含草稿</span>}
-            {segment.key === 'pending_review' && (
-              <span className={`text-xs tabular-nums ${(stats.oldest_pending_hours ?? 0) > 24 ? 'text-amber-700' : 'text-slate-500'}`}>
-                最久 {formatWait(stats.oldest_pending_hours)}
-              </span>
-            )}
-          </button>
-        ))}
+    <PageFrame variant="list">
+      <BackupPanel reminderOnly />
+      <OnboardingCard />
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h1 className="wl-page-title">审核总览 <span className="text-xs font-normal text-slate-500">全局统计 · 不受列表筛选影响</span></h1>
+        <Button variant="outline" disabled={loading} onClick={refresh}>刷新</Button>
       </div>
-
-      <MetricsOverview />
-
-      {recent.length > 0 && (
-        <section className="mb-4 rounded-lg border border-slate-200 bg-white text-xs">
-          <div className="flex items-center justify-between px-4 py-2.5">
-            <h2>
-              <button
-                type="button"
-                aria-expanded={recentOpen}
-                onClick={() => setRecentOpen((value) => !value)}
-                className="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900 tabular-nums hover:text-blue-700"
-              >
-                本次已处理 {formatNumber(recent.length)}
-                {recentOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-              </button>
-            </h2>
-            <button
-              type="button"
-              className="cursor-pointer text-slate-500 hover:text-slate-900"
-              onClick={() => {
-                clearRecentlyReviewed()
-                setRecent([])
-              }}
-            >
-              清空
-            </button>
+      <section className="mb-5" aria-label="全局业务概览">
+        {stats ? <>
+          <div className="grid grid-cols-2 divide-x divide-slate-200 rounded-[10px] border border-slate-200 bg-white md:grid-cols-4">
+            {segments.map(([key, label, count, detail]) => (
+              <div key={key} className="relative rounded-lg px-4 py-3 hover:bg-slate-50">
+                <button className="cursor-pointer text-left after:absolute after:inset-0 hover:text-blue-700" onClick={() => selectOverview(key, count)}>
+                  {label} <strong className="ml-2 text-xl font-semibold tabular-nums">{formatNumber(count)}</strong> 单
+                </button>
+                {key === 'due' && stats.reexport_due_count > 0 ? (
+                  <button className="relative block cursor-pointer py-1 text-xs text-amber-800 underline" onClick={() => selectOverview('stale', stats.reexport_due_count)}>
+                    含需重导 {formatNumber(stats.reexport_due_count)} 单
+                  </button>
+                ) : <p className={`mt-1 text-xs ${key === 'pending_review' && (stats.oldest_pending_hours ?? 0) > 24 ? 'text-amber-700' : 'text-slate-500'}`}>{detail}</p>}
+              </div>
+            ))}
           </div>
-          {recentOpen && (
-            <ul className="max-h-56 divide-y divide-slate-100 overflow-y-auto border-t border-slate-100">
-              {recent.map((entry) => {
-                const to = `/admin/submissions/${entry.id}`
-                const meta = STATUS_META[entry.action === 'approve' ? 'approved' : 'rejected']
-                return (
-                  <li key={entry.id} className="flex flex-wrap items-center gap-3 px-4 py-2">
-                    <span className="font-mono text-slate-800 tabular-nums">{entry.submission_no}</span>
-                    <Badge tone={meta.tone}>{meta.label}</Badge>
-                    <time dateTime={entry.at} className="text-slate-500 tabular-nums">{formatDateTime(entry.at)}</time>
-                    <Link to={to} state={linkState} className="ml-auto text-blue-700 hover:underline">查看</Link>
-                    <Link to={to} state={{ ...linkState, openReopen: true }} className="text-blue-700 hover:underline">
-                      撤销重开
-                    </Link>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </section>
-      )}
+          <details className="mt-2 text-slate-600">
+            <summary className="cursor-pointer py-1 text-[13px]">今日记账汇总（按记账日 {stats.business_date}）</summary>
+            <div className="flex flex-wrap items-center gap-3 py-2">
+              草稿 {formatNumber(stats.today_drafts)} 单（明细仅财务本人可见）
+              <Button variant="outline" onClick={() => selectOverview('today_pending', stats.today_pending)}>待审核 {formatNumber(stats.today_pending)} 单</Button>
+              <Button variant="outline" onClick={() => selectOverview('today_unexported', stats.today_unexported)}>待导出 {formatNumber(stats.today_unexported)} 单</Button>
+            </div>
+          </details>
+        </> : statsFailed ? <p role="alert">概览加载失败<Retry onClick={loadStats} /></p> : (
+          <div role="status" className="grid grid-cols-4 gap-2"><span className="sr-only">概览加载中…</span>
+            {STATUS_TABS.map(tab => <div key={tab.key} className="h-20 rounded-lg bg-slate-200 motion-safe:animate-pulse" />)}
+          </div>
+        )}
+        <MetricsOverview stats={stats} onFailed={() => selectOverview('failed')} />
+      </section>
 
       {/* 4-Status Tab Bar */}
       <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-slate-200">
         {STATUS_TABS.map((tab) => {
           const active = filters.status === tab.key
-          const count = statusCounts[tab.countKey] ?? 0
+          const count = loading ? null : statusCounts?.[tab.countKey]
           return (
             <button
               key={tab.key}
               type="button"
-              onClick={() => updateFilters({ status: tab.key, page: 1 })}
-              className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+              aria-pressed={active}
+              onClick={() => updateFilters({ status: tab.key, page: 1, export_scope: tab.key === 'approved' || tab.key === 'all' ? filters.export_scope : '' })}
+              className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer ${
                 active
                   ? 'border-blue-600 text-blue-700'
                   : 'border-transparent text-slate-600 hover:border-slate-300 hover:text-slate-900'
               }`}
             >
               <span>{tab.label}</span>
-              <span
-                className={`rounded-full px-1.5 py-0.5 text-[11px] tabular-nums ${
-                  active ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-500'
-                }`}
-              >
-                {formatNumber(count)}
-              </span>
+              {!filters.export_scope && <span className="text-xs tabular-nums">{formatNumber(count)}</span>}
             </button>
           )
         })}
+        {user?.id != null && <RecentDrawer key={user.id} userId={user.id} />}
       </div>
 
       {/* Filter & export bar */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-3.5">
+      <div className="wl-panel mb-5 space-y-3">
         <div className="flex flex-wrap items-center gap-2.5">
+          <input type="search" value={keywordInput} onChange={e => setKeywordInput(e.target.value)}
+            aria-label="搜索单号或员工" placeholder="搜索单号或员工" className={`${control} w-44 grow`} />
           <select
             value={filters.uploader_id}
             onChange={(e) => updateFilters({ uploader_id: e.target.value, page: 1 })}
             aria-label="上传人筛选"
-            className="h-8 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-500"
+            className={`${control} w-44`}
           >
             <option value="">全部上传人</option>
             {uploaders.map((u) => (
@@ -648,262 +791,211 @@ export function AdminSubmissionsPage() {
           </select>
 
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-            <span>{submittedDates ? '提交日期' : '记账日期'}</span>
+            <select aria-label="日期维度" value={filters.date_field}
+              className={control}
+              onChange={e => updateFilters({ date_field: e.target.value as AdminListFilterState['date_field'], page: 1 })}>
+              <option value="submitted_at">提交日期</option>
+              <option value="work_date">记账日期</option>
+            </select>
             <input
               type="date"
               value={filters.date_from}
-              onChange={(e) => updateFilters({ date_from: e.target.value, date_field: 'work_date', page: 1 })}
+              onChange={(e) => updateFilters({ date_from: e.target.value, page: 1 })}
               aria-label="开始日期"
-              className="h-8 rounded-md border border-slate-200 px-2 text-xs text-slate-700 tabular-nums focus:border-blue-500"
+              className={control}
             />
             <span>至</span>
             <input
               type="date"
               value={filters.date_to}
-              onChange={(e) => updateFilters({ date_to: e.target.value, date_field: 'work_date', page: 1 })}
+              onChange={(e) => updateFilters({ date_to: e.target.value, page: 1 })}
               aria-label="结束日期"
-              className="h-8 rounded-md border border-slate-200 px-2 text-xs text-slate-700 tabular-nums focus:border-blue-500"
+              className={control}
             />
           </div>
 
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={keywordInput}
-              onChange={(e) => setKeywordInput(e.target.value)}
-              aria-label="搜索单号或员工"
-              placeholder="搜索单号或员工"
-              className="h-8 w-44 rounded-md border border-slate-200 pr-2.5 pl-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500"
-            />
-          </div>
-
-          <div className="inline-flex items-center gap-1">
-            <select
-              value={filters.sort}
-              onChange={(e) => updateFilters({ sort: e.target.value, page: 1 })}
-              aria-label="排序字段"
-              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 focus:border-blue-500"
-            >
-              {SORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  按{opt.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() =>
-                updateFilters({ order: filters.order === 'desc' ? 'asc' : 'desc', page: 1 })
-              }
-              title={filters.order === 'desc' ? '切换升序' : '切换降序'}
-              aria-label={filters.order === 'desc' ? '切换升序' : '切换降序'}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
-            >
-              {filters.order === 'desc' ? (
-                <ArrowDown className="h-3.5 w-3.5" />
-              ) : (
-                <ArrowUp className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
-
-          {filters.has_ocr_failed && (
-            <button
-              type="button"
-              aria-label="取消仅识别失败筛选"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-xs text-blue-700 hover:bg-blue-100"
-              onClick={() => updateFilters({ has_ocr_failed: false, page: 1 })}
-            >
-              仅识别失败（已提交）<X className="h-3 w-3" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
-          >
-            <RotateCcw className="h-3 w-3" />
-            重置
-          </button>
+          <Button variant="outline" size="md" aria-expanded={more} onClick={() => setMore(!more)}>
+            更多筛选 {more ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </Button>
+          {usersFailed && <span className="text-xs">上传人加载失败<Retry onClick={loadUsers} /></span>}
         </div>
-
-        <div className="flex items-center gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={loading || total === 0 || exportingFormat !== null}
-            loading={exportingFormat === 'xlsx'}
-            onClick={() => handleExportFilteredClick('xlsx')}
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            <span className="tabular-nums">导出 Excel（{formatNumber(total)} 单）</span>
+        {more && <div className="flex flex-wrap items-center gap-2" role="group" aria-label="更多筛选">
+          <select value={filters.sort} onChange={e => updateFilters({ sort: e.target.value, page: 1 })} aria-label="排序字段" className={control}>
+            {Object.entries(SORT_LABELS).map(([value, label]) => <option key={value} value={value}>按{label}</option>)}
+          </select>
+          <Button variant="outline" size="md" onClick={() => updateFilters({ order: filters.order === 'desc' ? 'asc' : 'desc', page: 1 })}>
+            {filters.order === 'desc' ? '↓ 降序' : '↑ 升序'}
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={loading || total === 0 || exportingFormat !== null}
-            loading={exportingFormat === 'csv'}
-            onClick={() => handleExportFilteredClick('csv')}
-          >
-            <Download className="h-3.5 w-3.5" />
-            CSV
-          </Button>
+          <select aria-label="导出范围" className={control} value={filters.export_scope || (filters.export_stale_only ? 'legacy' : '')}
+            onChange={e => {
+              const scope = e.target.value as AdminListFilterState['export_scope']
+              updateFilters({ export_scope: scope, export_stale_only: false, status: scope ? 'approved' : filters.status, page: 1 })
+            }}>
+            <option value="">不限导出状态</option>
+            <option value="due">待导出</option>
+            <option value="stale">需重导</option>
+            {filters.export_stale_only && <option disabled value="legacy">旧导出失效（含未通过）</option>}
+          </select>
+          {([
+            ['red', '含红单', 'bg-rose-500'],
+            ['yellow', '含黄单', 'bg-amber-500'],
+            ['green', '含绿单', 'bg-emerald-500'],
+            ['low_confidence_only', '识别结果不确定', ''],
+            ['has_ocr_failed', '仅识别失败', ''],
+          ] as const).map(([key, label, dot]) => {
+            const flag = key === 'low_confidence_only' || key === 'has_ocr_failed'
+            const active = flag ? filters[key] : filters.triage === key
+            return (
+              <button key={key} type="button" aria-pressed={active}
+                onClick={() => updateFilters(flag ? { [key]: !active, page: 1 } : { triage: active ? '' : key, page: 1 })}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 text-xs ${active ? 'border-blue-300 bg-blue-50 text-blue-700' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}`}>
+                {dot && <span className={`size-2 rounded-full ${dot}`} />}{label}
+              </button>
+            )
+          })}
+        </div>}
+        <div className="flex flex-wrap items-center gap-2 text-[13px] text-slate-600">
+          <span role="status">当前筛选 · {loading ? (items.length ? '更新中…' : '加载中…') : total === null ? '加载失败' : `${formatNumber(total)} 单`}</span>
+          {!filters.date_from && !filters.date_to && <span>全日期</span>}
+          {chips.map(({ key, label }) => (
+            <button key={key} aria-label={`清除${label}`} className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md bg-blue-50 px-2 py-1 text-blue-700 hover:bg-blue-100"
+              onClick={() => updateFilters(clearFilterKey(filters, key))}>
+              <span className="truncate">{label}</span><X size={14} />
+            </button>
+          ))}
+          {chips.length > 0 && <Button variant="ghost" onClick={handleReset}>清除全部</Button>}
+          {items.length > 0 && <div className="ml-auto flex flex-wrap items-center gap-2">
+            {(pending || rejected) && <Button size="md" disabled={busy} loading={starting} onClick={openFirst}>
+              {pending ? '开始审核' : '查看退回原因'}
+            </Button>}
+            {!!approvedCount && (filters.export_scope || filters.status === 'approved') && <span>当前筛选已通过 {formatNumber(approvedCount)} 单</span>}
+            <Button variant={approvedCount ? 'primary' : 'outline'} size="md" disabled={busy} loading={exportingFormat === 'xlsx'}
+              onClick={() => handleExportFilteredClick('xlsx')}>
+              <FileSpreadsheet size={16} />{approvedCount ? exportLabel : '批量导出'} · Excel
+            </Button>
+            <Button variant="outline" size="md" disabled={busy} loading={exportingFormat === 'csv'} onClick={() => handleExportFilteredClick('csv')}>
+              <Download size={16} />CSV
+            </Button>
+          </div>}
         </div>
       </div>
 
+      {moved && !loading && <div role="status" className="sticky top-[var(--app-header-height)] z-10 mb-3 flex flex-wrap items-center gap-2 rounded-md bg-blue-50 px-4 py-2 text-sm text-blue-950">
+        {moved.message}
+        <Link to={`/admin/submissions/${moved.id}`} state={linkState} onClick={() => remember(moved.id)} className="text-blue-700 underline">查看该单据</Link>
+        <Button className="ml-auto" variant="ghost" aria-label="关闭提示" onClick={() => setMoved(undefined)}><X size={16} /></Button>
+      </div>}
       {/* Table */}
       <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500">
-            <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-            <span>加载中…</span>
+        {loading && !items.length ? (
+          <div className="space-y-4 p-4 motion-safe:animate-pulse" aria-hidden="true">
+            {[1, 2, 3, 4].map(n => <div key={n} className="h-9 rounded bg-slate-100" />)}
           </div>
+        ) : total === null ? (
+          <EmptyState tone="error" title="无法加载工单列表" action={<Button onClick={refresh}>重试</Button>} />
         ) : items.length === 0 ? (
-          <EmptyState title="没有符合条件的提交单" />
+          <EmptyState title={pendingClear ? '待审核队列已清空' : chips.length ? '没有匹配的工单' : '暂无已提交工单'}
+            action={chips.length > 0 && <Button onClick={handleReset}>{pendingClear ? '查看全部单据' : '清除筛选'}</Button>} />
         ) : (
           <>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[1220px] border-collapse text-left text-sm">
+            <div className="overflow-x-auto" aria-busy={loading} inert={loading}>
+              <table className="wl-table w-full min-w-[1024px] table-fixed border-collapse text-left tabular-nums">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-500">
                   <tr>
-                    <th className="px-3 py-3">提交单号</th>
-                    <th className="px-2 py-3">记账日期</th>
-                    <th className="px-2 py-3">上传人</th>
-                    <th className="px-2 py-3">单据 / 明细</th>
-                    <th className="px-2 py-3 text-right">工资总额</th>
-                    <th className="px-2 py-3 text-center">人工修正</th>
-                    <th className="px-2 py-3 text-center">低置信度</th>
-                    <th className="px-2 py-3">状态</th>
-                    <th className="px-2 py-3">提交时间</th>
-                    <th className="px-2 py-3">复核人</th>
-                    <th className="px-2 py-3">复核时间</th>
-                    <th className="px-2 py-3">复核意见</th>
-                    <th className="px-3 py-3 text-right">操作</th>
+                    <th className="w-[20%] px-3 py-3">单号 / 批次备注</th>
+                    <th className="w-[13%] px-2 py-3">上传人 / 规模</th>
+                    <th className="w-[17%] px-2 py-3">风险 / 人工变动</th>
+                    <th className="w-36 px-2 py-3 text-right">工资总额</th>
+                    <th className="px-2 py-3">状态 / 审核意见</th>
+                    <th className="w-28 px-2 py-3">{submittedDates ? '提交时间' : '记账日期'}</th>
+                    <th className="sticky right-0 w-32 bg-slate-50 px-3 py-3 text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {items.map((item) => {
                     const meta = STATUS_META[item.status]
+                    const { red = 0, yellow = 0, green = 0 } = item.triage_summary
+                    const anomalies = red + yellow
+                    const stale = item.export_stale || loadedFilters?.export_scope === 'stale'
+                    const oldExport = item.exported_at && item.reviewed_at && item.exported_at < item.reviewed_at
                     return (
                       <tr
                         key={item.id}
+                        id={`submission-${item.id}`}
                         className={`transition-colors ${item.id === highlightId ? 'bg-blue-50' : 'hover:bg-slate-50/70'}`}
                       >
                         <td className="px-3 py-3 font-medium tabular-nums">
                           <Link
                             to={`/admin/submissions/${item.id}`}
                             state={linkState}
-                            className="font-mono text-blue-600 tabular-nums whitespace-nowrap hover:underline"
+                            onClick={() => remember(item.id)}
+                            className="font-mono text-xs wrap-anywhere text-blue-700 hover:underline"
                           >
                             {item.submission_no}
                           </Link>
                           {item.remark && (
                             <p
-                              className="mt-0.5 max-w-36 truncate text-[11px] font-normal text-slate-400"
+                              className="mt-0.5 truncate text-xs font-normal text-slate-500"
                               title={item.remark}
                             >
                               {item.remark}
                             </p>
                           )}
                         </td>
-                        <td className="px-2 py-3 text-slate-700 tabular-nums whitespace-nowrap">
-                          {formatWorkDate(item.work_date)}
-                        </td>
-                        <td className="px-2 py-3 text-slate-800 whitespace-nowrap">
-                          <span className="block max-w-24 truncate" title={item.uploader_name}>{item.uploader_name}</span>
-                        </td>
-                        <td className="px-2 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                          <div>
-                            {formatNumber(item.image_count)} 图
-                            {item.sheet_count > 0 && ` (${formatNumber(item.sheet_count)} 单)`} ·{' '}
-                            {formatNumber(item.record_count)} 条
-                          </div>
-                          <TriageSummaryText summary={item.triage_summary} />
-                        </td>
-                        <td className="px-2 py-3 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                          {formatMoney(item.total_amount)}
-                        </td>
-                        <td className="px-2 py-3 text-center whitespace-nowrap">
-                          {item.manually_edited_count > 0 ? (
-                            <Badge tone="violet" className="tabular-nums">
-                              {formatNumber(item.manually_edited_count)} 处
-                            </Badge>
-                          ) : (
-                            <span className="text-xs text-slate-400 tabular-nums">0</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-3 text-center whitespace-nowrap">
-                          {item.low_confidence_count > 0 ? (
-                            <Badge tone="amber" className="tabular-nums">
-                              {formatNumber(item.low_confidence_count)} 条
-                            </Badge>
-                          ) : (
-                            <span className="text-xs text-slate-400 tabular-nums">0</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-3 whitespace-nowrap">
-                          <Badge tone={meta.tone}>{meta.label}</Badge>
-                        </td>
-                        <td className="px-2 py-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                          {item.submitted_at ? formatDateTime(item.submitted_at) : (
-                            <span className="text-slate-300">{EMPTY}</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-3 text-xs text-slate-700 whitespace-nowrap">
-                          {item.reviewer_name ? (
-                            <span className="block max-w-24 truncate" title={item.reviewer_name}>{item.reviewer_name}</span>
-                          ) : (
-                            <span className="text-slate-300">{EMPTY}</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                          {item.reviewed_at ? (
-                            formatDateTime(item.reviewed_at)
-                          ) : (
-                            <span className="text-slate-300">{EMPTY}</span>
-                          )}
+                        <td className="px-2 py-3 text-slate-800">
+                          <p className="truncate" title={item.uploader_name}>{item.uploader_name}</p>
+                          <p className="text-xs text-slate-500">{formatNumber(item.image_count)} 图 · {formatNumber(item.record_count)} 条</p>
                         </td>
                         <td className="px-2 py-3 text-xs text-slate-600">
-                          {item.review_comment ? (
-                            <span
-                              className="block max-w-24 truncate min-[1400px]:max-w-36"
-                              title={item.review_comment}
-                            >
-                              {item.review_comment}
-                            </span>
-                          ) : (
-                            <span className="text-slate-300">{EMPTY}</span>
-                          )}
+                          {anomalies || green ? (
+                            <Badge tone={red ? 'rose' : yellow ? 'amber' : 'emerald'} title={`红 ${red} · 黄 ${yellow} · 绿 ${green}`}>
+                              {red ? '高风险' : yellow ? '需关注' : '正常'} · 异常 {formatNumber(anomalies)}
+                            </Badge>
+                          ) : <Badge>未分级</Badge>}
+                          <p className="mt-1">人工 {formatNumber(item.manually_edited_count)} · 识别结果不确定 {formatNumber(item.low_confidence_count)}</p>
                         </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                        <td className="px-2 py-3 text-right font-semibold wrap-anywhere text-slate-900 tabular-nums">
+                          {formatMoney(item.total_amount)}
+                        </td>
+                        <td className="px-2 py-3 text-xs text-slate-600">
+                          <div className="flex flex-wrap gap-1" title={item.reviewed_at ? `${item.reviewer_name || EMPTY} · ${formatDateTime(item.reviewed_at)}` : undefined}>
+                            <Badge tone={meta.tone}>{meta.label}</Badge>
+                            {stale && <Badge tone="amber">{item.status === 'approved' ? '需重导' : '旧表已失效，不可发薪'}</Badge>}
+                          </div>
+                          {item.review_comment && <p className="mt-1 truncate" title={item.review_comment}>{item.review_comment}</p>}
+                        </td>
+                        <td className="px-2 py-3 text-xs text-slate-600">
+                          {submittedDates ? formatDateTime(item.submitted_at) : formatWorkDate(item.work_date, 'full')}
+                        </td>
+                        <td className={`sticky right-0 px-3 py-3 text-right ${item.id === highlightId ? 'bg-blue-50' : 'bg-white'}`}>
                           <div className="inline-flex items-center gap-1.5">
                             <Button
                               size="xs"
                               variant="ghost"
                               loading={exportingRowId === item.id}
-                              disabled={exportingRowId !== null}
+                              disabled={busy}
                               onClick={() => handleExportSingleClick(item)}
                               title="导出 Excel"
                               aria-label="导出 Excel"
                             >
-                              <FileSpreadsheet className="h-3.5 w-3.5" />
+                              导出
                             </Button>
                             <Link
                               to={`/admin/submissions/${item.id}`}
                               state={linkState}
+                              onClick={() => remember(item.id)}
                               className={`inline-flex h-7 items-center rounded-md border px-2 text-xs font-medium transition-colors ${
                                 item.status === 'pending_review'
-                                  ? 'border-transparent bg-blue-600 text-white hover:bg-blue-700'
+                                  ? 'border-blue-200 text-blue-700 hover:bg-blue-50'
                                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                               }`}
                             >
-                              {item.status === 'pending_review' ? '去复验' : '查看'}
+                              {item.status === 'pending_review' ? '审核' : '查看'}
                             </Link>
                           </div>
-                          {item.exported_at && (
-                            <p className="mt-0.5 text-xs text-slate-400 tabular-nums">
-                              已导出 {formatDateTime(item.exported_at)}
+                          {item.exported_at && !stale && (
+                            <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                              {item.status !== 'approved' ? '非正式导出' : oldExport || loadedFilters?.export_scope === 'due' ? '待正式导出 · 上次' : '已导出'} {formatDateTime(item.exported_at)}
                             </p>
                           )}
                         </td>
@@ -920,19 +1012,19 @@ export function AdminSubmissionsPage() {
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={filters.page <= 1}
+                  disabled={loading || filters.page <= 1}
                   onClick={() => updateFilters({ page: filters.page - 1 })}
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                   上一页
                 </Button>
                 <span className="px-2 tabular-nums">
-                  {formatNumber(filters.page)} / {formatNumber(totalPages)}
+                  {formatNumber(loadedFilters?.page)} / {formatNumber(totalPages)}
                 </span>
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={filters.page >= totalPages}
+                  disabled={loading || filters.page >= totalPages}
                   onClick={() => updateFilters({ page: filters.page + 1 })}
                 >
                   下一页
@@ -956,7 +1048,7 @@ export function AdminSubmissionsPage() {
             </Button>
             <Button
               variant="primary"
-              disabled={filters.status !== 'all' && !exportIncludeNonApproved}
+              disabled={busy || !(exportIncludeNonApproved ? total : approvedCount)}
               onClick={() => {
                 const fmt = exportConfirmFormat
                 setExportConfirmFormat(null)
@@ -973,10 +1065,13 @@ export function AdminSubmissionsPage() {
         <div className="space-y-3 text-sm text-slate-700">
           <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-            <p>当前筛选包含未通过的单据。</p>
+            <div className="min-w-0 space-y-1 wrap-anywhere">
+              <p>范围：{chips.map(c => c.label).join(' · ') || '全部已提交工单'}（跨页）</p>
+              <p>当前筛选共 {formatNumber(total)} 单，已通过 {formatNumber(approvedCount)} 单。本次将导出 {formatNumber(exportIncludeNonApproved ? total : approvedCount)} 单。</p>
+            </div>
           </div>
 
-          <label className="flex items-start gap-2 rounded-lg border border-slate-200 p-3 text-xs text-slate-700 cursor-pointer hover:bg-slate-50">
+          {total !== approvedCount && <label className="flex items-start gap-2 rounded-lg border border-slate-200 p-3 text-xs text-slate-700 cursor-pointer hover:bg-slate-50">
             <input
               type="checkbox"
               checked={exportIncludeNonApproved}
@@ -984,7 +1079,7 @@ export function AdminSubmissionsPage() {
               className="mt-0.5 h-4 w-4 rounded-md border-slate-300 text-blue-600 focus:ring-blue-500"
             />
             <span>同时导出未通过的单据</span>
-          </label>
+          </label>}
         </div>
       </Modal>
 
@@ -1000,6 +1095,7 @@ export function AdminSubmissionsPage() {
             </Button>
             <Button
               variant="primary"
+              disabled={busy}
               onClick={() => {
                 const target = rowExportConfirmItem
                 setRowExportConfirmItem(null)
@@ -1018,11 +1114,11 @@ export function AdminSubmissionsPage() {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <div>
               <p className="font-mono font-semibold tabular-nums">{rowExportConfirmItem.submission_no}</p>
-              <p className="mt-1">该单据未通过复核，仍要导出？</p>
+              <p className="mt-1">该单据未通过审核，仍要导出？</p>
             </div>
           </div>
         )}
       </Modal>
-    </div>
+    </PageFrame>
   )
 }

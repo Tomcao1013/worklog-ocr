@@ -8,13 +8,30 @@ export type ProcessType = 'main' | 'chemao' | 'chengmao'
 export type SectionType = 'upper_main' | 'bottom_process'
 export type QuantitySource = 'row_total' | 'daily_sum_fallback' | 'manual'
 export type SubmissionStatus = 'draft' | 'pending_review' | 'approved' | 'rejected'
-export type OCRStatus = 'pending' | 'processing' | 'completed' | 'failed'
+export type OCRStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'manual'
 export type VocabType = 'hint_term' | 'alias_rule'
 export type VocabCategory = 'product' | 'craft' | 'unit' | 'process'
 export type ExportFormat = 'xlsx' | 'csv'
+export type ExportScope = 'due' | 'stale'
+export type GuideStep = 'new' | 'started' | 'uploaded' | 'completed'
+export type GuideEvent = 'start' | 'skip'
+
+export interface UserGuideOut {
+  step: GuideStep
+  skipped: boolean
+}
+
+export interface BackupStatusOut {
+  last_backup_at: string | null
+  days_since_last_backup: number | null
+  backup_interval_days: number
+  due: boolean
+}
 
 // ===== Auth & Users =====
 export interface User {
+  ocr_provider?: string | null
+  is_mock_mode?: boolean | null
   id: number
   username: string
   display_name: string
@@ -62,13 +79,24 @@ export interface OCRSnapshot {
   unit_price: number | null
 }
 
+export interface DuplicateSubmissionRef {
+  id?: number | null
+  submission_no?: string | null
+  work_date?: string | null
+  status?: SubmissionStatus | null
+  can_view?: boolean
+}
+
 export interface FlagItem {
   code: string
   severity: FlagSeverity
   field: string
   message: string
   suggested_value?: unknown
-  meta?: Record<string, unknown> | null
+  meta?: (Record<string, unknown> & {
+    existing_submissions?: (DuplicateSubmissionRef | string)[]
+    duplicate_submission_id?: number | string
+  }) | null
   resolved: boolean
 }
 
@@ -156,6 +184,61 @@ export interface ValidationSummary {
 }
 
 // ===== Submissions & Records (3-tier) =====
+export interface RedInkCandidate {
+  text_raw: string
+  numeric_value?: number | null
+  zone: 'header_or_title' | 'in_grid' | 'bottom_process' | 'spec_or_other'
+  has_brace?: boolean
+  linked_row_refs?: string[]
+  location_hint?: string | null
+  confidence?: number | null
+  applicable?: boolean
+  exclude_reason?: string | null
+}
+
+interface SharedOcrEvidence {
+  document_confidence?: number
+  red_ink_candidates?: RedInkCandidate[]
+  price_source?: string
+  price_arbitration?: { selected?: string | number; selected_text?: string; candidates?: number[]; applicable_candidates?: RedInkCandidate[] }
+  bottom_total_altered?: boolean
+  auto_rotated_cw?: number
+}
+
+export interface ImageOcrEvidence extends SharedOcrEvidence {
+  confidence_breakdown?: Array<{
+    row_seq: number
+    row_total?: number
+    daily_cells?: Array<{ col_index: number; confidence: number }>
+  }>
+}
+
+export type BboxNorm = [number, number, number, number]
+
+export interface EmployeeSuggestion {
+  emp_code: string
+  process_type?: ProcessType | null
+  name: string
+  workshop: string
+  reason?: string
+}
+
+export interface RecordOcrEvidence extends SharedOcrEvidence {
+  bbox_image_rev?: number | null
+  bbox_norm?: BboxNorm | null
+  cell_bboxes?: Record<string, BboxNorm>
+  confidence_breakdown?: {
+    min_day_index?: number
+    min_day_confidence?: number
+    row_total?: number
+    overall?: number
+  }
+  quantity_source?: QuantitySource
+  section?: SectionType
+  block_index?: number
+  raw_label?: string
+}
+
 export interface SubmissionImage {
   id: number
   submission_id: number
@@ -164,6 +247,11 @@ export interface SubmissionImage {
   ocr_provider: string
   prompt_version?: string | null
   ocr_status: OCRStatus
+  ocr_original_amount?: number | string | null
+  ocr_generation?: number
+  ocr_started_at?: string | null
+  image_rev?: number
+  ocr_evidence?: ImageOcrEvidence | null
   created_at: string
   ocr_error?: string | null
   preprocess_meta?: PreprocessMeta | null
@@ -194,6 +282,7 @@ export interface SubmissionImageUpdatePayload {
 }
 
 export interface WorkRecord {
+  ocr_evidence?: RecordOcrEvidence | null
   id: number
   submission_id: number
   image_id: number | null
@@ -268,6 +357,7 @@ export interface ReviewEventOut {
 }
 
 export interface SubmissionDetail {
+  rule_change_notice?: string | null
   id: number
   submission_no: string
   uploader_id: number
@@ -283,6 +373,7 @@ export interface SubmissionDetail {
   submitted_at: string | null
   reviewed_at: string | null
   exported_at?: string | null
+  export_stale?: boolean
   created_at: string
   updated_at: string
   images: SubmissionImage[]
@@ -292,6 +383,7 @@ export interface SubmissionDetail {
 }
 
 export interface SubmissionUpdatePayload {
+  deleted_record_ids?: number[]
   work_date?: string
   remark?: string
   version?: number
@@ -311,6 +403,7 @@ export interface SubmissionListItem {
   submitted_at: string | null
   reviewed_at: string | null
   exported_at?: string | null
+  export_stale?: boolean
   created_at: string
   updated_at: string
   image_count: number
@@ -323,6 +416,8 @@ export interface SubmissionListItem {
 }
 
 export interface FinanceSubmissionListItem extends SubmissionListItem {
+  first_image_id?: number | null
+  first_image_rev?: number | null
   ocr_failed_count: number
   ocr_processing_count: number
 }
@@ -354,6 +449,9 @@ export interface FinanceSummaryItem {
   submitted_at: string | null
   reviewed_at: string | null
   updated_at: string
+  remark: string
+  review_comment_summary: string | null
+  total_amount: number
 }
 
 export interface FinanceMonthSummary {
@@ -371,12 +469,19 @@ export interface FinanceSummaryOut {
   drafts: FinanceSummaryItem[]
   pending: FinanceSummaryItem[]
   month: FinanceMonthSummary
+  recent: FinanceSummaryItem[]
 }
 
 // ===== Admin =====
 export interface AdminStats {
   pending_review: number
   today_submitted: number
+  export_due_count: number
+  reexport_due_count: number
+  business_date: string
+  today_drafts: number
+  today_pending: number
+  today_unexported: number
   approved: number
   rejected: number
   oldest_pending_hours: number | null
@@ -399,6 +504,9 @@ export interface AdminSubmissionListResponse {
 }
 
 export interface SubmissionNeighbors {
+  next_in_queue_id?: number | null
+  remaining_in_queue?: number
+  remaining_global_pending?: number
   prev_id: number | null
   next_id: number | null
   next_pending_id: number | null
@@ -410,7 +518,10 @@ export interface AdminReviewPayload {
   review_comment?: string
   version?: number
   annotations?: ReviewAnnotation[]
+  risk_acknowledgements?: string[]
 }
+
+export type ReviewRequest = AdminReviewPayload
 
 export interface ReopenPayload {
   reason: string
@@ -423,12 +534,15 @@ export type SettingSource = 'db' | 'env' | 'default'
 
 export interface SettingsItemOut {
   key: string
+  needs_url_resave?: boolean
   group: string
   label: string
   description: string
   value_type: SettingValueType
   value: unknown
   source: SettingSource
+  fallback_value?: unknown
+  fallback_source?: 'env' | 'default' | string
   is_secret: boolean
   has_value: boolean
   version: number
@@ -456,6 +570,30 @@ export interface SettingUpdateItem {
   value?: unknown
   clear?: boolean
   version?: number
+}
+
+export interface SettingsRollbackChange {
+  key: string
+  label: string
+  current_value: unknown
+  target_value: unknown
+  target_clear: boolean
+}
+
+export interface SettingsRollbackPreview {
+  available: boolean
+  audit_log_id: number | null
+  created_at: string | null
+  actor_name: string | null
+  changes: SettingsRollbackChange[]
+  skipped_secret_keys: string[]
+  blocked_reason: string | null
+}
+
+export interface SettingsRollbackResult {
+  settings: SettingsResponse
+  rolled_back_keys: string[]
+  skipped_secret_keys: string[]
 }
 
 export interface SettingsUpdateRequest {
@@ -487,6 +625,7 @@ export interface AuditLogOut {
   id: number
   actor_id?: number | null
   actor_name?: string | null
+  actor_name_snapshot?: string | null
   actor_username?: string | null
   action: string
   resource_type: string
@@ -496,6 +635,8 @@ export interface AuditLogOut {
   ip_address?: string | null
   created_at: string
 }
+
+export type AuditLogItem = AuditLogOut
 
 export interface AuditLogListResponse {
   items: AuditLogOut[]
@@ -593,6 +734,8 @@ export interface Employee {
   updated_at: string
 }
 
+export type EmployeeLookupItem = Pick<Employee, 'emp_code' | 'name' | 'workshop'>
+
 export interface EmployeeCreatePayload {
   emp_code: string
   name: string
@@ -667,14 +810,104 @@ export interface SpecVocabularyUpdatePayload {
   is_active?: boolean
 }
 
+export interface ImportFieldDiff {
+  field: string
+  label?: string
+  before: unknown
+  after: unknown
+}
+
 export interface ImportRowResult {
   row: number
   action: 'create' | 'update' | 'skip' | 'error'
   key: string
   message: string
+  changes?: ImportFieldDiff[]
+  field_diffs?: ImportFieldDiff[]
+}
+
+export interface MobileUploadTokenResponse {
+  token: string
+  upload_url: string
+  expires_at: string
+  submission_id: number | null
+}
+
+export interface MobileUploadInfo {
+  work_date: string
+  submission_id: number | null
+  submission_no: string | null
+  expires_at: string
+  max_image_bytes: number
+  uploaded_count: number
+  submission_version?: number
+  latest_image_id?: number
+}
+
+export interface MobileUploadResult {
+  submission_id: number
+  submission_no: string
+  uploaded_count: number
+  images: Array<{ id: number; original_filename: string; ocr_status: OCRStatus }>
+}
+
+export interface OnboardingStatus {
+  initial_password_changed: boolean
+  real_ocr_configured: boolean
+  has_real_ocr_submission: boolean
+  formal_master_data_ready: boolean
+  finance_account_ready: boolean
+  all_completed: boolean
+  has_legacy_sample_data: boolean
+  sample_employee_count: number
+  sample_piece_rate_count: number
+  is_mock_mode: boolean
+}
+
+export interface ClearSampleDataResult {
+  deleted_employees: number
+  deleted_piece_rates: number
+  skipped_referenced: number
+}
+
+export interface ShutdownCheckStatus {
+  last_backup_at: string | null
+  days_since_last_backup: number | null
+  is_localhost_request: boolean
+  active_ocr_count: number
+  in_flight_requests: number
+  active_users_count: number
+  active_users: Array<{ display_name: string; role: UserRole; last_seen_seconds_ago: number }>
+  draining: boolean
+  today_drafts: number
+  today_pending: number
+  today_unexported: number
+  can_shutdown_safely: boolean
+  ocr_provider: string
+  is_mock_mode: boolean
+  version: string
+}
+
+export interface HotBackupResult {
+  filename: string
+  size_bytes: number
+  created_at: string
+  backup_dir: string
+}
+
+export interface AccessCardInfo {
+  lan_url: string
+  hostname_url: string
+  local_url: string
+  ocr_provider: string
+  is_mock_mode: boolean
+  copy_text: string
 }
 
 export interface MasterDataImportResult {
+  preview_token?: string | null
+  field_diffs?: ImportFieldDiff[]
+  error_rows?: Array<Record<string, unknown>>
   created: number
   updated: number
   skipped: number

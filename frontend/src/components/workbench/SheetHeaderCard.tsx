@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
-import type { FlagItem, SubmissionImage, TriageStatus } from '../../api/types'
-import { EMPTY, formatNumber, formatUnitPrice } from '../../utils/format'
-import { Badge, type BadgeTone } from '../ui/Badge'
+import { useEffect, useId, useRef, useState } from 'react'
+import type { ProcessType, SubmissionImage, WorkRecord } from '../../api/types'
+import { computeProcessTotalsExact, isCellChanged, summarizeQuantitiesByUnit } from '../../api/validation'
+import { EMPTY, formatMoney, formatNumber, formatUnitPrice } from '../../utils/format'
 
 export interface SheetHeaderCardProps {
   image: SubmissionImage
+  records?: WorkRecord[]
+  workDate?: string
   readOnly?: boolean
   focusedField?: string | null
   onChangeHeader?: (
@@ -12,307 +14,148 @@ export interface SheetHeaderCardProps {
     patch: Partial<Pick<SubmissionImage, 'sheet_no' | 'normalized_product' | 'main_unit_price'>>,
   ) => void
   onApplyMainPrice?: (imageId: number, price: number) => void
+  onSyncMainPrice?: (price: number, options?: { skipManuallyEdited: boolean }) => void
   onToggleResolveFlag?: (imageId: number, flagCode: string) => void
 }
 
-const TRIAGE_META: Record<TriageStatus, { label: string; tone: BadgeTone; dot: string }> = {
-  green: { label: '已就绪', tone: 'emerald', dot: 'bg-emerald-500' },
-  yellow: { label: '待确认', tone: 'amber', dot: 'bg-amber-400' },
-  red: { label: '有错误', tone: 'rose', dot: 'bg-rose-500' },
-}
+const processes = { main: '主加工', chemao: '车毛', chengmao: '称毛' }
+const inputClass = 'h-7 min-w-0 rounded border border-transparent bg-transparent px-1 font-medium text-slate-900 hover:border-slate-200 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500/20'
 
-const SHEET_FLAG_LABELS: Record<string, string> = {
-  OCR_FAILED: '识别失败',
-  PARSE_ERROR: '识别错误',
-  WORKLOAD_HIGH_WARNING: '数量偏高',
-  MISSING_SHEET_NO: '缺少单号',
-  SPEC_UNRESOLVED: '规格待确认',
-  MULTIPLE_MAIN_PRICES: '多主单价',
-  SUSPICIOUS_PRICE: '可疑单价',
-  GRAND_TOTAL_MISMATCH: '总计差异',
-  CROSS_PROCESS_DIFF: '跨工序差异',
-  DUPLICATE_SHEET_NO: '单号重复',
-  LOW_RESOLUTION: '低分辨率',
-  DATE_SEQ_ANOMALY: '日期异常',
-  GRAND_TOTAL_MISSING: '无底部总计',
-}
-
-function buildRawSpecText(image: SubmissionImage): string {
-  const parts: string[] = []
-  if (image.product_name_raw?.trim()) parts.push(image.product_name_raw.trim())
-  if (image.price_field_text_raw?.trim()) parts.push(image.price_field_text_raw.trim())
-  for (const spec of image.extra_specs || []) {
-    if (spec.text_raw?.trim()) parts.push(spec.text_raw.trim())
-  }
-  return parts.join(' / ')
-}
-
-function isUnresolvedWarning(flags: FlagItem[], code: string): boolean {
-  return flags.some((f) => f.code === code && f.severity === 'warning' && !f.resolved)
+function displayQuantities(quantities: ReturnType<typeof summarizeQuantitiesByUnit>) {
+  return quantities.map(({ total, unit }) => `${formatNumber(total)} ${unit}`).join(' + ') || EMPTY
 }
 
 export function SheetHeaderCard({
-  image,
-  readOnly = false,
-  focusedField = null,
-  onChangeHeader,
-  onApplyMainPrice,
-  onToggleResolveFlag,
+  image, records, workDate, readOnly = false, focusedField, onChangeHeader,
+  onApplyMainPrice, onSyncMainPrice, onToggleResolveFlag,
 }: SheetHeaderCardProps) {
-  const [priceDraft, setPriceDraft] = useState(
-    image.main_unit_price !== null && image.main_unit_price !== undefined
-      ? String(image.main_unit_price)
-      : '',
-  )
-
-  // Keep draft synced when switching images or receiving external updates
+  const header = useRef<HTMLDivElement>(null)
+  const preview = useRef<HTMLDivElement>(null)
+  const previewId = useId()
+  const [skip, setSkip] = useState(true)
+  const [expanded, setExpanded] = useState<boolean | null>(null)
+  const [priceDraft, setPriceDraft] = useState(String(image.main_unit_price ?? ''))
   useEffect(() => {
-    const incoming =
-      image.main_unit_price !== null && image.main_unit_price !== undefined
-        ? String(image.main_unit_price)
-        : ''
-    setPriceDraft((prev) => {
-      const prevTrim = prev.trim()
-      const prevNum = prevTrim === '' ? null : Number(prevTrim)
-      const incomingNum = image.main_unit_price ?? null
-      if (prevNum === incomingNum && prevTrim !== '') return prev
-      return incoming
-    })
+    setPriceDraft(prev => prev.trim() && Number(prev) === image.main_unit_price ? prev : String(image.main_unit_price ?? ''))
   }, [image.id, image.main_unit_price])
+  useEffect(() => {
+    setExpanded(null)
+    preview.current?.hidePopover?.()
+  }, [image.id])
+  useEffect(() => {
+    const name = focusedField === 'product_spec' ? 'normalized_product' : focusedField
+    const field = Array.from(header.current?.querySelectorAll('input') ?? []).find(input => input.name === name)
+    field?.focus()
+    field?.select()
+    if (['totals', 'process_sums', 'upper_grand_total'].includes(name ?? '')) setExpanded(true)
+  }, [focusedField, image.id])
 
-  const rawSpecText = buildRawSpecText(image)
-  const product = image.normalized_product?.trim() || rawSpecText
-  const triage = TRIAGE_META[image.triage_status] || TRIAGE_META.yellow
-  const flags = image.flags || []
-
-  const upperSum = image.process_totals?.upper_sum ?? image.process_totals?.main_sum ?? null
-  const chemaoSum = image.process_totals?.chemao_sum ?? null
-  const chengmaoSum = image.process_totals?.chengmao_sum ?? null
-  const grandTotal = image.upper_grand_total ?? null
-
-  const grandMismatch = isUnresolvedWarning(flags, 'GRAND_TOTAL_MISMATCH')
-  const crossDiff = isUnresolvedWarning(flags, 'CROSS_PROCESS_DIFF')
-
-  const parsedMainPrice = (() => {
-    const t = priceDraft.trim()
-    if (t === '') return null
-    const n = Number(t)
-    return Number.isFinite(n) ? n : null
-  })()
-
-  const handlePriceChange = (raw: string) => {
-    setPriceDraft(raw)
-    const trimmed = raw.trim()
-    if (trimmed === '') {
-      onChangeHeader?.(image.id, { main_unit_price: null })
-      return
-    }
-    const n = Number(trimmed)
-    if (Number.isFinite(n)) {
-      onChangeHeader?.(image.id, { main_unit_price: n })
-    }
-  }
+  const rows = records?.filter(r => r.image_id === image.id)
+  const main = rows?.filter(r => r.process_type === 'main')
+  const edited = main?.filter(r => r.ocr_snapshot ? isCellChanged(r, 'unit_price') : r.unit_price != null).length ?? 0
+  const price = Number(priceDraft)
+  const validPrice = Number.isFinite(price) && price > 0
+  const totals = computeProcessTotalsExact(rows ?? [])
+  const upper = summarizeQuantitiesByUnit(rows?.filter(r => r.section === 'upper_main') ?? [])
+  const mixed = new Set(rows?.map(r => r.unit.trim() || '条')).size > 1
+  const present = Object.values(totals).flatMap(t => t.quantity == null ? [] : [t.quantity])
+  const grand = image.upper_grand_total
+  const compareGrand = grand != null && upper.length === 1
+  const crossDiff = !mixed && present.some(q => q !== present[0])
+  const grandDiff = !mixed && compareGrand && upper[0].total !== grand
+  const comparable = !mixed && rows?.every(r => Number.isFinite(r.quantity)) && (present.length >= 2 || compareGrand)
+  const saved = image.process_totals
+  const flags = (image.flags ?? []).filter(f => !rows || (
+    (f.code !== 'CROSS_PROCESS_DIFF' || crossDiff) && (f.code !== 'GRAND_TOTAL_MISMATCH' || grandDiff)
+  ))
+  const resolved = (code: string) => image.resolved_sheet_flags?.includes(code) || flags.some(f => f.code === code && f.resolved)
+  const imbalance = (crossDiff && !resolved('CROSS_PROCESS_DIFF')) || (grandDiff && !resolved('GRAND_TOTAL_MISMATCH'))
+  const pending = flags.filter(f => !resolved(f.code) && f.severity !== 'info')
+  const showDetails = expanded ?? (mixed || imbalance)
+  const raw = [image.product_name_raw, image.price_field_text_raw, ...(image.extra_specs ?? []).map(s => s.text_raw)].filter(Boolean).join(' / ')
+  const dates = (image.date_columns ?? []).map(d => d.raw_text || d.day_number).filter(Boolean)
+  const date = workDate || (dates.length > 1 ? `${dates[0]}–${dates[dates.length - 1]}` : String(dates[0] ?? EMPTY))
 
   return (
-    <div className="border-b border-slate-200 bg-white px-3.5 py-2.5 text-xs">
-      {/* Row 1: Editable sheet header fields */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <Badge tone={triage.tone} size="xs" className="shrink-0">
-          <span className={`h-1.5 w-1.5 rounded-full ${triage.dot}`} />
-          <span>{triage.label}</span>
-        </Badge>
-
-        {/* sheet_no */}
-        <label className="flex items-center gap-1.5">
-          <span className="shrink-0 text-slate-500">单号</span>
-          {readOnly ? (
-            <span
-              className={`max-w-36 truncate font-mono tabular-nums font-semibold ${image.sheet_no?.trim() ? 'text-slate-900' : 'text-slate-300'}`}
-              title={image.sheet_no || undefined}
-            >
-              {image.sheet_no?.trim() || EMPTY}
-            </span>
-          ) : (
-            <input
-              type="text"
-              value={image.sheet_no || ''}
-              onChange={(e) => onChangeHeader?.(image.id, { sheet_no: e.target.value })}
-              placeholder="如 0018537"
-              title={image.sheet_no || undefined}
-              className={`h-7 w-24 rounded-md border px-2 text-xs font-medium font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
-                focusedField === 'sheet_no'
-                  ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
-                  : !image.sheet_no?.trim()
-                    ? 'border-rose-300 bg-rose-50/60 text-rose-900'
-                    : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:border-blue-500 focus:bg-white'
-              }`}
-            />
-          )}
+    <div className="shrink-0 border-b border-slate-200 bg-white text-xs text-slate-600 tabular-nums">
+      <div ref={header} className="flex h-[43px] items-center gap-2 overflow-x-auto px-2 whitespace-nowrap">
+        <span role="img" aria-label={{ green: '已就绪', yellow: '待确认', red: '有错误' }[image.triage_status]}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${image.triage_status === 'green' ? 'bg-emerald-500' : image.triage_status === 'red' ? 'bg-rose-500' : 'bg-amber-400'}`} />
+        <label className="flex items-center">单号
+          <input name="sheet_no" readOnly={readOnly} value={image.sheet_no ?? ''} placeholder={EMPTY} title={image.sheet_no ?? ''}
+            onChange={e => onChangeHeader?.(image.id, { sheet_no: e.target.value })}
+            className={`${inputClass} w-20 font-mono ${!image.sheet_no?.trim() ? 'bg-rose-50' : ''}`} />
         </label>
-
-        {/* normalized_product */}
-        <label className="flex min-w-[180px] flex-1 items-center gap-1.5">
-          <span className="shrink-0 text-slate-500">品名/规格</span>
-          {readOnly ? (
-            <span className={`truncate font-medium ${product ? 'text-slate-800' : 'text-slate-300'}`} title={product || undefined}>
-              {product || EMPTY}
-            </span>
-          ) : (
-            <input
-              type="text"
-              value={image.normalized_product || ''}
-              onChange={(e) => onChangeHeader?.(image.id, { normalized_product: e.target.value })}
-              placeholder="规范品名/规格"
-              title={rawSpecText ? `规格原文：${rawSpecText}` : undefined}
-              className={`h-7 min-w-0 flex-1 rounded-md border px-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
-                focusedField === 'normalized_product' || focusedField === 'product_spec'
-                  ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
-                  : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:border-blue-500 focus:bg-white'
-              }`}
-            />
-          )}
+        <label className="flex items-center">日期<input name="date_month" readOnly value={date} title={date} className={`${inputClass} w-20`} /></label>
+        <label className="flex min-w-24 flex-1 items-center">品名
+          <input name="normalized_product" readOnly={readOnly} value={image.normalized_product || (readOnly ? raw : '')}
+            placeholder="品名/规格" title={raw ? `规格原文：${raw}` : image.normalized_product ?? ''}
+            onChange={e => onChangeHeader?.(image.id, { normalized_product: e.target.value })} className={`${inputClass} flex-1`} />
         </label>
-
-        {/* main_unit_price + sync button */}
-        <div className="flex items-center gap-1.5">
-          <label className="flex items-center gap-1.5">
-            <span className="shrink-0 text-slate-500">主单价</span>
-            {readOnly ? (
-              <span className={`font-semibold tabular-nums ${image.main_unit_price == null ? 'text-slate-300' : 'text-slate-900'}`}>
-                {formatUnitPrice(image.main_unit_price)}
-              </span>
-            ) : (
-              <div className="relative flex items-center">
-                <span className="pointer-events-none absolute left-2 text-[11px] text-slate-400">¥</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={priceDraft}
-                  onChange={(e) => handlePriceChange(e.target.value)}
-                  onBlur={() => {
-                    setPriceDraft(
-                      image.main_unit_price !== null && image.main_unit_price !== undefined
-                        ? String(image.main_unit_price)
-                        : '',
-                    )
-                  }}
-                  placeholder="0.00"
-                  className={`h-7 w-20 rounded-md border pl-5 pr-1.5 text-right text-xs font-medium tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500/25 ${
-                    focusedField === 'main_unit_price'
-                      ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-500/20'
-                      : 'border-slate-200 bg-slate-50/60 text-slate-900 focus:border-blue-500 focus:bg-white'
-                  }`}
-                />
-              </div>
-            )}
-          </label>
-
-          {!readOnly && onApplyMainPrice && (
-            <button
-              type="button"
-              disabled={parsedMainPrice === null || parsedMainPrice <= 0}
-              onClick={() => {
-                if (parsedMainPrice !== null && parsedMainPrice > 0) {
-                  onApplyMainPrice(image.id, parsedMainPrice)
-                }
-              }}
-              className="h-7 rounded-md border border-blue-200 bg-blue-50 px-2 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 cursor-pointer whitespace-nowrap"
-            >
-              同步主单价
-            </button>
-          )}
-        </div>
+        <label className="flex items-center">主单价
+          <input name="main_unit_price" readOnly={readOnly} inputMode="decimal" placeholder="0.00"
+            value={readOnly ? formatUnitPrice(image.main_unit_price) : priceDraft} className={`${inputClass} w-16 text-right`}
+            onBlur={() => setPriceDraft(String(image.main_unit_price ?? ''))}
+            onChange={e => {
+              const value = e.target.value
+              setPriceDraft(value)
+              if (Number.isFinite(Number(value))) onChangeHeader?.(image.id, { main_unit_price: value.trim() ? Number(value) : null })
+            }} />
+        </label>
+        {!readOnly && (onSyncMainPrice || onApplyMainPrice) && <>
+          <button type="button" disabled={!validPrice || main?.length === 0} popoverTarget={previewId}
+            className="rounded border border-slate-200 px-2 py-1 hover:bg-slate-50 disabled:opacity-50"
+            onClick={e => {
+              setSkip(true)
+              const rect = e.currentTarget.getBoundingClientRect()
+              if (preview.current) {
+                preview.current.style.left = `${Math.max(8, rect.right - 260)}px`
+                preview.current.style.top = `${Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 200))}px`
+              }
+            }}>同步</button>
+          <div ref={preview} id={previewId} popover="auto" className="fixed inset-auto m-0 max-h-[90vh] w-[260px] overflow-auto rounded-lg border border-slate-200 bg-white p-3 text-xs whitespace-normal text-slate-700 shadow-lg">
+            <strong>同步主单价 {formatUnitPrice(price)}</strong>
+            <p className="my-2">{main ? `共 ${main.length} 条主加工记录（其中 ${edited} 条已人工改价）` : '无法统计人工改价，确认后将覆盖本图全部主加工单价。'}</p>
+            {main && new Set(main.map(r => r.unit_price).filter(p => p != null)).size > 1 && <p className="mb-2 text-amber-800">本图存在多个主单价，请核实。</p>}
+            {main && <label className="flex items-center gap-1"><input type="checkbox" checked={skip} onChange={e => setSkip(e.target.checked)} />跳过已人工改价的 {edited} 条</label>}
+            {!onSyncMainPrice && skip && edited > 0 && <p className="text-amber-800">当前页面仅支持全部覆盖。</p>}
+            <div className="mt-3 flex justify-end gap-3">
+              <button type="button" popoverTarget={previewId} popoverTargetAction="hide">取消</button>
+              <button type="button" className="rounded bg-blue-600 px-2 py-1 text-white disabled:opacity-50"
+                disabled={!validPrice || main?.length === 0 || (skip && edited > 0 && (!onSyncMainPrice || edited === main?.length))}
+                onClick={() => {
+                  if (onSyncMainPrice) onSyncMainPrice(price, { skipManuallyEdited: skip })
+                  else onApplyMainPrice?.(image.id, price)
+                  preview.current?.hidePopover()
+                }}>确认同步</button>
+            </div>
+          </div>
+        </>}
+        <button type="button" aria-expanded={showDetails} onClick={() => setExpanded(showDetails ? (mixed || imbalance ? false : null) : true)}
+          className={`rounded-full px-2 py-1 ${imbalance || pending.length ? 'bg-amber-50 text-amber-900' : 'bg-slate-100'}`}>
+          {mixed ? '混合单位，请分单位核对' : imbalance ? '对账差异' : crossDiff || grandDiff ? '差异已确认' : comparable ? '✓ 对账平' : '对账详情'}
+          {pending.length > 0 && ` · ${pending.length} 项`}
+        </button>
       </div>
-
-      {/* Raw spec muted subtext */}
-      {rawSpecText && (
-        <p className="mt-1 truncate text-[11px] text-slate-400" title={rawSpecText}>
-          规格原文：{rawSpecText}
-        </p>
-      )}
-
-      {/* Row 2: Three-way reconciliation strip */}
-      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-slate-100 bg-slate-50/80 px-2.5 py-1.5 text-[11px] text-slate-600 tabular-nums">
-        <span
-          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 ${
-            grandMismatch ? 'bg-amber-100 font-medium text-amber-900 ring-1 ring-amber-300' : ''
-          }`}
-        >
-          <span>上表合计</span>
-          <strong className={upperSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(upperSum)}</strong>
-          <span className="text-slate-400">·</span>
-          <span>底部总计</span>
-          <strong className={grandTotal === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(grandTotal)}</strong>
-        </span>
-
-        <span className="h-3 w-px bg-slate-200" />
-
-        <span
-          className={`inline-flex items-center gap-2 rounded-md px-1.5 py-0.5 ${
-            crossDiff ? 'bg-amber-100 font-medium text-amber-900 ring-1 ring-amber-300' : ''
-          }`}
-        >
-          <span>
-            车毛 <strong className={chemaoSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(chemaoSum)}</strong>
-          </span>
-          <span className="text-slate-300">|</span>
-          <span>
-            称毛 <strong className={chengmaoSum === null ? 'font-normal text-slate-300' : 'font-semibold text-slate-900'}>{formatNumber(chengmaoSum)}</strong>
-          </span>
-        </span>
-      </div>
-
-      {/* Row 3: Sheet flags */}
-      {flags.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {flags.map((flag, idx) => {
-            const label = SHEET_FLAG_LABELS[flag.code] || { error: '错误', warning: '待确认', info: '提醒' }[flag.severity]
-            const isError = flag.severity === 'error'
-            const isInfo = flag.severity === 'info'
-            const isWarning = flag.severity === 'warning'
-            const resolved = Boolean(flag.resolved)
-
-            let chipClass = 'border-slate-200 bg-slate-50 text-slate-600'
-            if (resolved) {
-              chipClass = 'border-emerald-200 bg-emerald-50/70 text-emerald-700'
-            } else if (isError) {
-              chipClass = 'border-rose-300 bg-rose-50 text-rose-800'
-            } else if (isWarning) {
-              chipClass = 'border-amber-300 bg-amber-50 text-amber-900'
-            } else if (isInfo) {
-              chipClass = 'border-blue-200 bg-blue-50 text-blue-800'
-            }
-
-            return (
-              <div
-                key={`${flag.code}-${idx}`}
-                title={flag.message}
-                className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${chipClass}`}
-              >
-                <span className={`font-medium shrink-0 ${resolved ? 'line-through opacity-80' : ''}`}>
-                  {label}
-                </span>
-                <span className={`truncate max-w-[260px] ${resolved ? 'line-through opacity-65' : 'opacity-85'}`}>
-                  {flag.message}
-                </span>
-                {!readOnly && isWarning && onToggleResolveFlag && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleResolveFlag(image.id, flag.code)}
-                    className={`ml-1 inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                      resolved
-                        ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
-                        : 'bg-amber-200/80 text-amber-950 hover:bg-amber-300'
-                    }`}
-                  >
-                    {resolved ? '撤销确认' : '确认无误'}
-                  </button>
-                )}
-              </div>
-            )
-          })}
+      {showDetails && <div className="flex flex-wrap gap-x-3 gap-y-1 bg-slate-50 px-3 py-1.5">
+        {(Object.keys(processes) as ProcessType[]).map(type => {
+          const { quantities, amount } = totals[type]
+          const quantity = rows ? displayQuantities(quantities) : formatNumber(saved?.[`${type}_sum`] ?? (type === 'main' ? saved?.upper_sum : null))
+          const complete = quantities.length > 0 && !rows?.some(r => r.process_type === type && (r.quantity == null || r.unit_price == null))
+          return <span key={type}>{processes[type]} {quantity} {rows && formatMoney(complete ? amount : null)}</span>
+        })}
+        <span>上表合计 {rows ? displayQuantities(upper) : formatNumber(saved?.upper_sum ?? saved?.main_sum)}{!mixed && ` / 底部总计 ${formatNumber(grand)}`}</span>
+        {raw && <span className="truncate" title={raw}>规格原文：{raw}</span>}
+      </div>}
+      {(showDetails ? flags : pending).map((flag, i) => (
+        <div key={`${flag.code}-${i}`} className={`flex items-center gap-2 px-3 py-1 ${resolved(flag.code) || flag.severity === 'info' ? 'text-slate-500' : flag.severity === 'error' ? 'text-rose-800' : 'text-amber-900'}`}>
+          <span className="truncate" title={flag.message}>{rows && flag.code === 'CROSS_PROCESS_DIFF' ? '跨工序合计存在差异' : rows && flag.code === 'GRAND_TOTAL_MISMATCH' ? '上表合计与底部总计不一致' : flag.message}</span>
+          {!readOnly && flag.severity === 'warning' && onToggleResolveFlag && <button type="button" className="shrink-0 rounded border px-1.5 py-0.5" onClick={() => {
+            setExpanded(null)
+            onToggleResolveFlag(image.id, flag.code)
+          }}>{resolved(flag.code) ? '撤销确认' : '确认无误'}</button>}
         </div>
-      )}
+      ))}
     </div>
   )
 }

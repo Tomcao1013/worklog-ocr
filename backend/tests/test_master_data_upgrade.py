@@ -3,6 +3,7 @@ import io
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import openpyxl
 import pytest
@@ -12,7 +13,15 @@ from app.core import config as config_module
 from app.core import database as db_module
 from app.core.seed import seed_default_master_data, seed_default_users
 from app.main import app
-from app.models import Employee, Submission, User, WorkRecord
+from app.models import (
+    Employee,
+    PieceRate,
+    SpecVocabulary,
+    Submission,
+    SubmissionImage,
+    User,
+    WorkRecord,
+)
 from app.services.settings_service import SettingsService
 
 
@@ -102,6 +111,19 @@ def test_pagination_sorting_and_is_active_filtering(test_env):
         headers=admin_h,
     )
     assert v_in.status_code == 201
+
+    for resource, filters, expected in [
+        ("employees", {"workshop": "二车间"}, "停用员工"),
+        ("piece-rates", {"process_type": "main"}, "ZZ停用工价"),
+        ("vocabularies", {"vocab_type": "hint_term", "category": "product"}, "停用词条"),
+    ]:
+        url = f"/api/admin/master-data/{resource}/export"
+        params = {"format": "csv", "is_active": False, "q": "停用", **filters}
+        exported = client.get(url, params=params, headers=admin_h)
+        rows = list(csv.reader(io.StringIO(exported.content.decode("utf-8-sig"))))
+        assert len(rows) == 2 and expected in rows[1]
+        empty = client.get(url, params={**params, "q": "不存在的词"}, headers=admin_h)
+        assert len(empty.text.splitlines()) == 1
 
     # Employees: pagination, desc sort, is_active filter
     emp_p1 = client.get(
@@ -304,7 +326,7 @@ def test_vocabulary_invalid_regex_and_duplicate_conflict(test_env):
     assert dup.status_code == 409
 
 
-def test_import_dry_run_and_preserve_existing_columns(test_env):
+def test_import_dry_run_and_preserve_existing_columns(test_env, monkeypatch):
     client, Session = test_env
     admin_h = _login(client, "admin", "admin123")
 
@@ -337,6 +359,26 @@ def test_import_dry_run_and_preserve_existing_columns(test_env):
     assert dry_res["updated"] == 1
     assert dry_res["skipped"] == 1
     assert len(dry_res["rows"]) == 3
+    assert dry_res["rows"][0]["field_diffs"] == [
+        {"field": "name", "label": "姓名", "before": "原名", "after": "新名字"}
+    ]
+    assert dry_res["error_rows"] == [dry_res["rows"][2]]
+    token = dry_res["preview_token"]
+    url = "/api/admin/master-data/employees/import"
+    for data, signature, skip, status in [
+        (csv_bytes + b"\n", token, True, 409),
+        (csv_bytes, token[:-1] + ("0" if token[-1] != "0" else "1"), True, 409),
+        (csv_bytes, token, False, 400),
+    ]:
+        response = client.post(url, params={"preview_token": signature, "skip_errors": skip},
+                               files={"file": ("emp.csv", data)}, headers=admin_h)
+        assert response.status_code == status, response.text
+
+    with monkeypatch.context() as patch:
+        patch.setattr("app.api.master_data.time", SimpleNamespace(time=lambda: int(token.split('.')[0])))
+        expired = client.post(url, params={"preview_token": token}, headers=admin_h,
+                              files={"file": ("emp.csv", csv_bytes)})
+        assert expired.status_code == 409
 
     # Verify DB was NOT mutated by dry_run
     with Session() as db:
@@ -349,12 +391,17 @@ def test_import_dry_run_and_preserve_existing_columns(test_env):
     # Real import: updates name, preserves existing non-empty workshop & is_active when blank
     real = client.post(
         "/api/admin/master-data/employees/import",
-        params={"dry_run": False},
+        params={"skip_errors": True},
+        data={"preview_token": token},
         files={"file": ("emp.csv", csv_bytes, "text/csv")},
         headers=admin_h,
     )
     assert real.status_code == 200, real.text
     assert real.json()["dry_run"] is False
+    assert real.json()["skipped"] == 1
+    stale = client.post(url, params={"preview_token": token}, headers=admin_h,
+                        files={"file": ("emp.csv", csv_bytes)})
+    assert stale.status_code == 409
 
     with Session() as db:
         e810 = db.query(Employee).filter(Employee.emp_code == "810").one()
@@ -362,6 +409,86 @@ def test_import_dry_run_and_preserve_existing_columns(test_env):
         assert e810.workshop == "精纺车间"  # preserved!
         assert e810.is_active is False  # preserved!
         assert db.query(Employee).filter(Employee.emp_code == "811").one().name == "全新员工"
+
+
+@pytest.mark.parametrize("resource,model,csv", [
+    ("employees", Employee, "emp_code,name\n99991,预检员工\n"),
+    ("piece-rates", PieceRate, "product_key,process_type,unit_price\n预检品,main,2.30\n"),
+    ("vocabularies", SpecVocabulary, "vocab_type,raw_pattern\nhint_term,预检词\n"),
+])
+def test_import_requires_preview_token(test_env, resource, model, csv):
+    client, Session = test_env
+    headers = _login(client, "admin", "admin123")
+    url = f"/api/admin/master-data/{resource}/import"
+    files = {"file": ("data.csv", csv.encode())}
+    with Session() as db:
+        before = db.query(model).count()
+    for params in ({}, {"preview_token": ""}, {"preview_token": "  ", "skip_errors": True}):
+        response = client.post(url, headers=headers, files=files, params=params)
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"] == "正式导入前必须先执行预检并提供 preview_token"
+    with Session() as db:
+        assert db.query(model).count() == before
+
+
+@pytest.mark.parametrize("resource,header,row,field,old,new", [
+    ("piece-rates", "product_key,process_type,unit_price", "测试价,main,", "unit_price", "2.10", "2.30"),
+    ("vocabularies", "vocab_type,raw_pattern,priority", "hint_term,测试词,", "priority", "10", "20"),
+])
+def test_preview_updates(test_env, resource, header, row, field, old, new):
+    client, _ = test_env
+    headers = _login(client, "admin", "admin123")
+    url = f"/api/admin/master-data/{resource}/import"
+
+    def upload(value, active, **params):
+        content = f"{header},is_active\n{row}{value},{active}\n".encode()
+        return client.post(url, headers=headers, params=params, files={"file": ("data.csv", content)})
+
+    initial = upload(old, 1, dry_run=True).json()
+    assert upload(old, 1, preview_token=initial["preview_token"]).json()["created"] == 1
+    preview = upload(new, 0, dry_run=True).json()
+    diffs = {d["field"]: (d["before"], d["after"]) for d in preview["rows"][0]["field_diffs"]}
+    assert diffs == {field: (old, new), "is_active": ("启用", "停用")}
+    assert upload(new, 0, preview_token=preview["preview_token"]).json()["updated"] == 1
+
+
+def test_rate_impact_counts_distinct_submissions(test_env):
+    client, Session = test_env
+    headers = _login(client, "admin", "admin123")
+    with Session() as db:
+        admin = db.query(User).filter_by(username="admin").one()
+        for i, status in enumerate(["draft", "pending_review", "rejected", "approved", "approved"]):
+            sub = Submission(submission_no=f"impact-{i}", work_date=date.today(),
+                             uploader_id=admin.id, status=status)
+            sub.records = [WorkRecord(product_spec="规格A", workshop="乙" if i == 4 else "甲",
+                                      process_type="main") for _ in range(2)]
+            db.add(sub)
+        db.commit()
+    response = client.get("/api/admin/master-data/piece-rates/impact", headers=headers,
+                          params={"product_key": "规格A", "process_type": "main", "workshop": "甲"})
+    assert response.json() == {"affected_pending_count": 3, "approved_frozen_count": 1}
+
+
+def test_bottom_rate_impact_prefers_image_product(test_env):
+    client, Session = test_env
+    headers = _login(client, "admin", "admin123")
+    with Session() as db:
+        admin = db.query(User).filter_by(username="admin").one()
+        for status, product in [("pending_review", "规格A"), ("approved", "")]:
+            image = SubmissionImage(normalized_product=product, orig_file_path="a.jpg",
+                                    proc_file_path="b.jpg", original_filename="a.jpg")
+            sub = Submission(submission_no=f"bottom-{status}", work_date=date.today(),
+                             uploader_id=admin.id, status=status, images=[image])
+            db.add(sub)
+            db.flush()
+            db.add(WorkRecord(submission_id=sub.id, image_id=image.id, section="bottom_process",
+                              process_type="chemao", product_spec="车毛"))
+        db.commit()
+
+    for key, pending, frozen in [("规格A", 1, 0), ("车毛", 0, 1)]:
+        response = client.get("/api/admin/master-data/piece-rates/impact", headers=headers,
+                              params={"product_key": key, "process_type": "chemao"})
+        assert response.json() == {"affected_pending_count": pending, "approved_frozen_count": frozen}
 
 
 def test_master_data_exports_valid_and_sanitize_formula_injection(test_env):

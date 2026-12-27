@@ -445,14 +445,17 @@ def test_approved_submission_detail_does_not_drift_on_threshold_change(
             assert up_resp.status_code == 200, up_resp.text
 
             # Submit & approve
+            detail = client.get(f"/api/finance/submissions/{sub_id}", headers=f_headers).json()
             submit_resp = client.post(
-                f"/api/finance/submissions/{sub_id}/submit", headers=f_headers
+                f"/api/finance/submissions/{sub_id}/submit",
+                json={"version": detail["version"]},
+                headers=f_headers,
             )
             assert submit_resp.status_code == 200, submit_resp.text
 
             approve_resp = client.post(
                 f"/api/admin/submissions/{sub_id}/review",
-                json={"action": "approve", "comment": "ok"},
+                json={"action": "approve", "comment": "ok", "version": submit_resp.json()["version"]},
                 headers=a_headers,
             )
             assert approve_resp.status_code == 200, approve_resp.text

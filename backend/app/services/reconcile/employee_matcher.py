@@ -6,20 +6,71 @@ _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789"
 EMP_LABEL_RE = re.compile(r"^(\d{1,4})\s*([车称挑])?$")
 EMP_CODE_RE = re.compile(r"^\d{1,4}$")
 
+_SUFFIX_PROCESS: dict[str, ProcessType] = {"车": "chemao", "称": "chengmao", "挑": "chengmao"}
+
 PROCESS_DISPLAY_NAMES: dict[ProcessType, str] = {
     "chemao": "车毛",
     "chengmao": "称毛",
 }
 
 
+_CONFUSABLES = str.maketrans("OoDIlL|SsBZz", "000111155822")
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    if len(a) != len(b):
+        short, long = sorted((a, b), key=len)
+        return len(long) == len(short) + 1 and any(
+            long[:i] + long[i + 1:] == short for i in range(len(long))
+        )
+    diff = [i for i, char in enumerate(a) if char != b[i]]
+    if len(diff) != 2:
+        return len(diff) == 1
+    i, j = diff
+    return j == i + 1 and a[i] == b[j] and a[j] == b[i]
+
+
+def suggest_employees(
+    raw_code: str, employees_by_code: dict[str, MasterEmployee], limit: int = 3,
+) -> list[dict[str, str]]:
+    raw = raw_code.strip()
+    process_type = _SUFFIX_PROCESS.get(raw[-1:])
+    code_part = raw[:-1].rstrip() if process_type else raw
+    digits = code_part.translate(_FULLWIDTH_DIGITS).translate(_CONFUSABLES)
+    if limit <= 0 or not digits.isdecimal() or len(digits) > 5:
+        return []
+
+    ranked = {}
+    for emp in employees_by_code.values():
+        code = emp.emp_code
+        if not emp.is_active or code in ranked:
+            continue
+        if digits == code and raw != code:
+            rank = 0
+        elif _one_edit_apart(digits, code):
+            rank = 1
+        else:
+            continue
+        ranked[code] = (rank, emp)
+
+    return [
+        {"emp_code": code, "name": emp.name, "workshop": emp.workshop,
+         "reason": "易混淆字符" if rank == 0 else "1位偏差",
+         **({"process_type": process_type} if process_type else {})}
+        for code, (rank, emp) in sorted(ranked.items(), key=lambda item: (item[1][0], item[0]))[:limit]
+    ]
+
+
 def parse_emp_label(
     emp_label_raw: str,
     section: str = "upper_main",
+    employees_by_code: dict[str, MasterEmployee] | None = None,
 ) -> tuple[str, ProcessType, list[FlagItem]]:
     """Split an employee label (e.g. '516车', '504称', '506') into code and process_type."""
     cleaned = (emp_label_raw or "").translate(_FULLWIDTH_DIGITS).strip()
     m = EMP_LABEL_RE.match(cleaned)
     if not m:
+        suggestions = suggest_employees(emp_label_raw or "", employees_by_code) if employees_by_code else []
         return (
             "",
             "main",
@@ -29,18 +80,13 @@ def parse_emp_label(
                     severity="error",
                     field="emp_label_raw",
                     message=f"工号格式非法：「{emp_label_raw or ''}」",
+                    meta={"suggestions": suggestions} if suggestions else None,
                 )
             ],
         )
 
     staff_code = m.group(1)
-    suffix = m.group(2)
-    if suffix == "车":
-        process_type: ProcessType = "chemao"
-    elif suffix in ("称", "挑"):
-        process_type = "chengmao"
-    else:
-        process_type = "main"
+    process_type = _SUFFIX_PROCESS.get(m.group(2) or "", "main")
 
     return staff_code, process_type, []
 
@@ -71,7 +117,7 @@ def match_employee(
                 severity="warning",
                 field="staff_code",
                 message=f"工号 {code} 不在花名册中，请补录花名册或手动填写姓名",
-                meta={"staff_code": code},
+                meta={"staff_code": code, "suggestions": suggest_employees(code, employees_by_code)},
             )
         ],
     )

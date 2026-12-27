@@ -71,7 +71,9 @@ def get_image_file(
     if submission is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="所属提交单不存在")
 
-    if current_user.role != "admin" and submission.uploader_id != current_user.id:
+    if submission.uploader_id != current_user.id and (
+        current_user.role != "admin" or submission.status == "draft"
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该原图")
 
     upload_root = settings.resolved_upload_dir

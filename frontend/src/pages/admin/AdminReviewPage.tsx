@@ -17,8 +17,8 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react'
-import { ApiError } from '../../api/client'
-import { adminApi, type AdminFilterParams } from '../../api/endpoints'
+import { ApiError, displaySystemText, translateError } from '../../api/client'
+import { adminApi, confirmMockExport, formatExportReceipt } from '../../api/endpoints'
 import type {
   ExportFormat,
   ReviewAnnotation,
@@ -28,9 +28,13 @@ import type {
 } from '../../api/types'
 import {
   collectNavigationIssues,
-  computePreviewAmount,
+  computeRecordAmountCentsBigInt,
+  formatCentsBigInt,
+  parseAmountToCentsBigInt,
+  sumRecordAmountsExact,
   type IssueTarget,
 } from '../../api/validation'
+import { MasterDataQuickDrawer, processLabels, type RateReference } from '../../components/admin/MasterDataQuickDrawer'
 import { SplitPane } from '../../components/layout/SplitPane'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
@@ -41,7 +45,9 @@ import { ImageViewer } from '../../components/workbench/ImageViewer'
 import PriceLibraryNotice from '../../components/workbench/PriceLibraryNotice'
 import {
   RecordTable,
-  type FocusField,
+  dailyColumn,
+  mapFieldNameToFocusField,
+  reviewCellValue,
   type FocusTarget,
 } from '../../components/workbench/RecordTable'
 import { ReviewTimeline } from '../../components/workbench/ReviewTimeline'
@@ -53,17 +59,18 @@ import {
   type ViewScope,
 } from '../../components/workbench/ValidationBar'
 import { useAuth } from '../../stores/auth'
+import { useGuide } from '../../stores/guide'
 import {
   EMPTY,
   formatDateTime,
-  formatMoney,
   formatNumber,
   formatWorkDate,
   STATUS_META,
 } from '../../utils/format'
-import { bindIssueShortcuts } from '../../utils/keyboard'
+import { resolveLowConfidenceCellCol } from '../../utils/imageCacheLru'
+import { bindIssueShortcuts, useRegisterShortcuts } from '../../utils/keyboard'
 import { pushRecentlyReviewed, removeRecentlyReviewed } from '../../utils/recentlyReviewed'
-import { buildAdminFilterParams, buildReturnSearch, parseAdminListSearch } from '../../utils/reviewFilters'
+import { buildReturnSearch, parseNeighborParams } from '../../utils/reviewFilters'
 
 const REJECT_PHRASES = [
   '数量与原图不符',
@@ -76,6 +83,7 @@ const POLL_INTERVAL_MS = 2500
 
 interface LocationState {
   fromSearch?: string
+  fromKey?: string
   openReopen?: boolean
 }
 
@@ -85,6 +93,12 @@ interface PostReviewReceipt {
   action: 'approve' | 'reject' | 'reopen'
 }
 
+interface PinnedCellAnnotation {
+  key: string
+  label: string
+  annotation: ReviewAnnotation
+}
+
 interface IssueOption {
   key: string
   issue: IssueTarget
@@ -92,62 +106,120 @@ interface IssueOption {
   label: ReactNode
 }
 
-function mapFieldNameToFocusField(field?: string | null, code?: string): FocusField | undefined {
-  if (code === 'ROW_SUM_MISMATCH') return 'daily_cells'
-  switch (field) {
-    case 'staff_code':
-    case 'emp_label_raw':
-      return 'staff_code'
-    case 'staff_name':
-      return 'staff_name'
-    case 'product_spec':
-      return 'product_spec'
-    case 'quantity':
-      return 'quantity'
-    case 'unit_price':
-      return 'unit_price'
-    case 'daily_cells':
-      return 'daily_cells'
-    default:
-      return undefined
+function makeCellPin(record: WorkRecord, field: string, fieldLabel: string): PinnedCellAnnotation {
+  const value = String(reviewCellValue(record, field) ?? record[field as keyof WorkRecord] ?? EMPTY).slice(0, 160) || EMPTY
+  const staff = record.staff_code ? ` · 工号 ${record.staff_code.slice(0, 80)}` : ''
+  const label = `第 ${record.row_index + 1} 行${staff} · ${fieldLabel}（当前 ${value}）`
+  return {
+    key: `${record.id}:${field}`, label,
+    annotation: { record_id: record.id, image_id: record.image_id, field, message: `${label}：请核对${fieldLabel}` },
   }
+}
+
+function cents(row: Pick<WorkRecord, 'quantity' | 'unit_price'> & { amount?: number | null }) {
+  return computeRecordAmountCentsBigInt(row.quantity, row.unit_price) ?? parseAmountToCentsBigInt(row.amount) ?? 0n
+}
+
+const abs = (value: bigint) => value < 0n ? -value : value
+
+function money(value: bigint, signed = false) {
+  return formatCentsBigInt(value, { signed })
+}
+
+function summarize(records: WorkRecord[], images: SubmissionDetail['images'] = []) {
+  let original = 0n, current = 0n, edited = 0, largest = 0n
+  const covered = new Set<number>()
+  for (const img of images) {
+    const baseline = parseAmountToCentsBigInt(img.ocr_original_amount)
+    if (baseline === null) continue
+    original += baseline
+    covered.add(img.id)
+  }
+  let target: WorkRecord | undefined
+  for (const row of records) {
+    const before = row.ocr_snapshot ? cents(row.ocr_snapshot) : 0n
+    const after = cents(row)
+    if (row.image_id === null || !covered.has(row.image_id)) original += before
+    current += after
+    if (!row.ocr_snapshot || row.is_manually_edited) edited++
+    if (abs(after - before) > abs(largest)) {
+      largest = after - before
+      target = row
+    }
+  }
+  return { original, current, net: current - original, edited, largest, target }
+}
+
+function approvalRisks(detail: SubmissionDetail, net: bigint) {
+  const risks: string[] = []
+  const keys = new Set<string>()
+  const { record_issues, sheet_issues } = detail.validation
+  const imageLabels = new Map(detail.images.map((img, i) => [img.id, `图 ${i + 1}`]))
+  function add(label: string, flags: WorkRecord['flags']) {
+    for (const flag of flags) {
+      if (flag.resolved || flag.severity !== 'warning') continue
+      keys.add(flag.code)
+      risks.push(`${label}：${flag.message}`)
+    }
+  }
+  for (const img of detail.images) add(imageLabels.get(img.id)!, sheet_issues[img.id] ?? img.flags)
+  for (const row of detail.records) {
+    add(`${imageLabels.get(row.image_id ?? -1) ?? '无图'} · 第 ${row.row_index + 1} 行 ${row.staff_name}`, record_issues[row.id] ?? row.flags)
+  }
+  // 未配置大额阈值，所有非零净变动均需签收。
+  if (net !== 0n) {
+    keys.add('MANUAL_AMOUNT_DELTA')
+    risks.push(`整单人工净变动 ${money(net, true)}`)
+  }
+  return { risks, requiredRiskKeys: [...keys].sort() }
+}
+
+function ExportStatus({ submission }: { submission: SubmissionDetail }) {
+  if (submission.export_stale === true) return <Badge tone="rose">旧导出已失效（需重导）</Badge>
+  if (!submission.exported_at) return null
+  return <Badge tone="emerald" size="xs" className="tabular-nums">已导出 {formatDateTime(submission.exported_at)}</Badge>
 }
 
 function recordHasFlagIssue(record: WorkRecord): boolean {
   return (record.flags || []).some((f) => f.severity === 'error' || f.severity === 'warning')
 }
 
-function parseNeighborParams(
-  fromSearch?: string,
-): Omit<AdminFilterParams, 'page' | 'page_size'> {
-  if (!fromSearch) return {}
-  const parsed = parseAdminListSearch(new URLSearchParams(fromSearch))
-  return {
-    ...buildAdminFilterParams(parsed),
-    sort: parsed.sort,
-    order: parsed.order,
-  }
-}
+const CONFLICT_MESSAGE = '这张工单已被其他人修改，已保留您填写的意见。请重新加载最新数据并重新核实风险项后再决定。'
 
 export function AdminReviewPage() {
   const { id } = useParams<{ id: string }>()
+  const [readonlyFilter, setReadonlyFilter] = useState<AdminRecordFilter>('all')
+  return <ReviewDetail key={id} submissionId={Number(id)} readonlyFilter={readonlyFilter} onFilterChange={setReadonlyFilter} />
+}
+
+function ReviewDetail({ submissionId, readonlyFilter, onFilterChange }: {
+  submissionId: number
+  readonlyFilter: AdminRecordFilter
+  onFilterChange: (filter: AdminRecordFilter) => void
+}) {
   const navigate = useNavigate()
   const location = useLocation()
   const { showToast } = useToast()
-  const { refreshBadgeCount } = useAuth()
+  const { refreshBadgeCount, refreshUser, user } = useAuth()
+  const guide = useGuide()
 
-  const submissionId = Number(id)
   const locationState = (location.state as LocationState | null) ?? null
   const fromSearch = locationState?.fromSearch
+  const fromKey = locationState?.fromKey
 
   const [loading, setLoading] = useState(true)
   const [submission, setSubmission] = useState<SubmissionDetail | null>(null)
   const [neighbors, setNeighbors] = useState<SubmissionNeighbors | null>(null)
   const [activeImageId, setActiveImageId] = useState<number | null>(null)
   const [selectedRecordId, setSelectedRecordId] = useState<number | null>(null)
+  const [activeCellColIndex, setActiveCellColIndex] = useState<number | null>(null)
+  const [spotlightAutoZoomSeq, setSpotlightAutoZoomSeq] = useState(0)
+  const [pinnedCellAnnotations, setPinnedCellAnnotations] = useState<PinnedCellAnnotation[]>([])
   const [flashSeq, setFlashSeq] = useState(0)
   const [scope, setScope] = useState<ViewScope>('current')
-  const [adminFilter, setAdminFilter] = useState<AdminRecordFilter>('all')
+  const [adminFilter, setAdminFilter] = useState(readonlyFilter)
+  const [acceptedRiskList, setAcceptedRiskList] = useState<string | null>(null)
+  const [rateReference, setRateReference] = useState<RateReference | null>(null)
 
   const [activeIssueIndex, setActiveIssueIndex] = useState(-1)
   const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null)
@@ -163,7 +235,9 @@ export function AdminReviewPage() {
   const [reopenReason, setReopenReason] = useState('')
 
   const [submitting, setSubmitting] = useState(false)
-  const [reprocessingImageId, setReprocessingImageId] = useState<number | null>(null)
+  const [queueFailed, setQueueFailed] = useState(false)
+  const queueRequest = useRef(0)
+  const detailRequest = useRef(0)
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
   const [exportConfirmFormat, setExportConfirmFormat] = useState<ExportFormat | null>(null)
   const [postReviewReceipt, setPostReviewReceipt] = useState<PostReviewReceipt | null>(null)
@@ -172,74 +246,76 @@ export function AdminReviewPage() {
   const pollTimerRef = useRef<number | null>(null)
   const neighborParams = useMemo(() => parseNeighborParams(fromSearch), [fromSearch])
 
-  // Reset ALL local state whenever submissionId changes
-  useEffect(() => {
-    setSubmission(null)
-    setNeighbors(null)
-    setActiveImageId(null)
-    setSelectedRecordId(null)
-    setScope('current')
-    setAdminFilter('all')
-    setActiveIssueIndex(-1)
-    setFocusTarget(null)
-    setFocusedSheetField(null)
-    setTimelineOpen(false)
-    setRejectModalOpen(false)
-    setReviewComment('')
-    setSelectedAnnotationKeys([])
-    setApproveModalOpen(false)
-    setApproveComment('')
-    setReopenModalOpen(false)
-    setReopenReason('')
-    setSubmitting(false)
-    setReprocessingImageId(null)
-    setExportingFormat(null)
-    setExportConfirmFormat(null)
-    setPostReviewReceipt(null)
-    setConflictError(null)
-  }, [submissionId])
-
   const loadNeighbors = useCallback(async () => {
     if (!Number.isFinite(submissionId) || submissionId <= 0) return
+    const seq = ++queueRequest.current
+    setNeighbors(null)
+    setQueueFailed(false)
     try {
       const res = await adminApi.getNeighbors(submissionId, neighborParams)
+      if (seq !== queueRequest.current) return
       setNeighbors(res)
-    } catch {
-      // Non-blocking secondary request
+      return true
+    } catch (err) {
+      if (seq !== queueRequest.current) return
+      setQueueFailed(true)
+      showToast(`审核队列加载失败：${translateError(err)}`, 'error')
+      return false
     }
-  }, [submissionId, neighborParams])
+  }, [submissionId, neighborParams, showToast])
+
+  // ReviewDetail 按单据 ID 挂载；同一单据的插旗与签收只对当前版本有效。
+  const reviewVersion = useRef<SubmissionDetail['version'] | null>(null)
+  const applySubmission = useCallback((detail: SubmissionDetail, resetDecision = false) => {
+    if (resetDecision || (reviewVersion.current !== null && reviewVersion.current !== detail.version)) {
+      if (reviewVersion.current !== detail.version) setPostReviewReceipt(null)
+      setPinnedCellAnnotations([])
+      setSelectedAnnotationKeys([])
+      setAcceptedRiskList(null)
+      setRejectModalOpen(false)
+      setApproveModalOpen(false)
+      setReopenModalOpen(false)
+    }
+    reviewVersion.current = detail.version
+    setSubmission(detail)
+  }, [])
 
   const loadDetail = useCallback(
-    async (options: { silent?: boolean } = {}) => {
+    async (mode: 'initial' | 'poll' | 'reload' | 'conflict' = 'initial') => {
       if (!Number.isFinite(submissionId) || submissionId <= 0) {
         navigate('/admin/submissions', { replace: true })
         return
       }
-      if (!options.silent) setLoading(true)
+      const seq = ++detailRequest.current
+      if (mode === 'initial') setLoading(true)
       try {
         const detail = await adminApi.getSubmission(submissionId)
-        setSubmission(detail)
-        setConflictError(null)
+        if (seq !== detailRequest.current) return
+        applySubmission(detail, mode === 'conflict')
+        if (!detail.images.length) setScope('all')
+        if (mode === 'initial' || mode === 'conflict') setConflictError(null)
         setActiveImageId((prev) =>
           prev !== null && detail.images.some((i) => i.id === prev)
             ? prev
             : (detail.images[0]?.id ?? null),
         )
+        return true
       } catch (err) {
-        if (!options.silent) {
-          showToast(err instanceof ApiError ? err.message : '加载复验详情失败', 'error')
-          navigate('/admin/submissions', { replace: true })
-        }
+        if (seq !== detailRequest.current) return
+        if (mode !== 'poll') showToast(`审核详情加载失败：${translateError(err)}`, 'error')
+        if (mode === 'initial') navigate('/admin/submissions', { replace: true })
+        return false
       } finally {
-        if (!options.silent) setLoading(false)
+        if (mode === 'initial' && seq === detailRequest.current) setLoading(false)
       }
     },
-    [submissionId, navigate, showToast],
+    [submissionId, navigate, showToast, applySubmission],
   )
 
   useEffect(() => {
     void loadDetail()
     void loadNeighbors()
+    return () => { detailRequest.current++; queueRequest.current++ }
   }, [loadDetail, loadNeighbors])
 
   useEffect(() => {
@@ -247,11 +323,12 @@ export function AdminReviewPage() {
     if (submission.status === 'approved' || submission.status === 'rejected') {
       setReopenModalOpen(true)
     } else {
-      removeRecentlyReviewed(submissionId)
+      removeRecentlyReviewed(submissionId, user?.id)
       showToast('单据已不在可撤销状态', 'info')
     }
-    navigate(location.pathname, { replace: true, state: { fromSearch } })
+    navigate(location.pathname, { replace: true, state: { fromSearch, fromKey } })
   }, [
+    user?.id,
     locationState?.openReopen,
     submission?.id,
     submission?.status,
@@ -259,10 +336,11 @@ export function AdminReviewPage() {
     location.pathname,
     navigate,
     fromSearch,
+    fromKey,
     showToast,
   ])
 
-  // Poll submission while any image is pending/processing (e.g. after Admin reprocess)
+  // Keep the read-only view current while OCR is running.
   const hasProcessingImages = useMemo(
     () =>
       Boolean(
@@ -278,9 +356,9 @@ export function AdminReviewPage() {
       window.clearInterval(pollTimerRef.current)
       pollTimerRef.current = null
     }
-    if (!hasProcessingImages) return
+    if (!hasProcessingImages || submitting || conflictError) return
     pollTimerRef.current = window.setInterval(() => {
-      void loadDetail({ silent: true })
+      void loadDetail('poll')
     }, POLL_INTERVAL_MS)
     return () => {
       if (pollTimerRef.current !== null) {
@@ -288,7 +366,7 @@ export function AdminReviewPage() {
         pollTimerRef.current = null
       }
     }
-  }, [hasProcessingImages, loadDetail])
+  }, [hasProcessingImages, loadDetail, submitting, conflictError])
 
   const records = useMemo(() => submission?.records || [], [submission])
   const images = useMemo(() => submission?.images || [], [submission])
@@ -341,13 +419,30 @@ export function AdminReviewPage() {
     })
   }, [images, records, navigationIssues])
 
+  const pinnedCellKeys = useMemo(() => new Set(pinnedCellAnnotations.map(pin => pin.key)), [pinnedCellAnnotations])
+  const handlePinCellIssue = useCallback((record: WorkRecord, field: string, fieldLabel: string) => {
+    const pin = makeCellPin(record, field, fieldLabel)
+    const { key } = pin
+    if (pinnedCellKeys.has(key)) {
+      setPinnedCellAnnotations(prev => prev.filter(pin => pin.key !== key))
+      setSelectedAnnotationKeys(prev => prev.filter(k => k !== key))
+      return
+    }
+    setPinnedCellAnnotations(prev => [...prev, pin])
+    setSelectedAnnotationKeys(prev => [...prev, key])
+  }, [pinnedCellKeys])
+
+  const annotationOptions = useMemo(() => [
+    ...pinnedCellAnnotations,
+    ...issueOptions,
+  ], [pinnedCellAnnotations, issueOptions])
   const selectedAnnotations = useMemo<ReviewAnnotation[]>(() => {
     const selectedSet = new Set(selectedAnnotationKeys)
-    return issueOptions.filter((opt) => selectedSet.has(opt.key)).map((opt) => opt.annotation)
-  }, [issueOptions, selectedAnnotationKeys])
+    return annotationOptions.filter((opt) => selectedSet.has(opt.key)).map((opt) => opt.annotation)
+  }, [annotationOptions, selectedAnnotationKeys])
 
   const scopedRecords = useMemo(() => {
-    if (scope === 'current' && activeImage && images.length >= 2) {
+    if (scope === 'current' && activeImage) {
       return records.filter((r) => r.image_id === activeImage.id)
     }
     const orderMap = new Map<number, number>()
@@ -360,15 +455,37 @@ export function AdminReviewPage() {
     })
   }, [records, scope, activeImage, images])
 
-  const filterCounts = useMemo(() => {
-    let edited = 0
-    let issues = 0
-    for (const r of scopedRecords) {
-      if (r.ocr_snapshot === null || r.is_manually_edited) edited++
-      if (recordHasFlagIssue(r)) issues++
+  const { rateNotices, missingRate } = useMemo(() => {
+    let missingKey: string | undefined
+    const groups = new Map<string, RateReference>()
+    const products = new Map(images.map(img => [img.id, img.normalized_product?.trim()]))
+    for (const row of scopedRecords) {
+      const flags = submission?.validation.record_issues[row.id] ?? row.flags
+      const flag = flags.find(f => ['PRICE_CONFLICT', 'RATE_NOT_IN_MASTER', 'MISSING_UNIT_PRICE'].includes(f.code))
+      if (!flag && row.unit_price != null) continue
+      const product_key = (row.image_id != null && products.get(row.image_id)) || row.product_spec.trim()
+      if (!product_key) continue
+      const workshop = row.workshop.trim()
+      const key = JSON.stringify([product_key, row.process_type, workshop])
+      if (row.unit_price == null || flags.some(f => !f.resolved && ['RATE_NOT_IN_MASTER', 'MISSING_UNIT_PRICE'].includes(f.code))) missingKey ??= key
+      if (!groups.get(key)?.unit_price) groups.set(key, { product_key, process_type: row.process_type, workshop, unit_price: row.unit_price })
     }
-    return { edited, issues }
-  }, [scopedRecords])
+    return { rateNotices: [...groups.values()], missingRate: missingKey ? groups.get(missingKey) : undefined }
+  }, [scopedRecords, submission, images])
+
+  const whole = useMemo(() => summarize(records, images), [records, images])
+  const summary = useMemo(() => scope === 'current' && activeImage
+    ? summarize(scopedRecords, [activeImage]) : whole, [scope, activeImage, scopedRecords, whole])
+  const { risks, requiredRiskKeys } = useMemo(() => submission
+    ? approvalRisks(submission, whole.net)
+    : { risks: [], requiredRiskKeys: [] }, [submission, whole.net])
+  const failed = images.filter(img => img.ocr_status === 'failed').length
+  const errors = submission?.validation.error_count ?? 0
+  const blocked = [hasProcessingImages && '图片仍在等待或识别中', failed && `${failed} 张图片识别失败，需重识别或转手工`,
+    errors && `${errors} 处阻断错误未解决`, conflictError && '请重新加载最新版本'].filter(Boolean).join('；')
+  const riskList = JSON.stringify([submission?.version, requiredRiskKeys, risks])
+  const riskAccepted = acceptedRiskList === riskList
+  const canApprove = !blocked && (!risks.length || riskAccepted)
 
   const visibleRecords = useMemo(() => {
     if (adminFilter === 'all') return scopedRecords
@@ -384,15 +501,6 @@ export function AdminReviewPage() {
     return records.filter((r) => r.image_id === activeImage.id).length
   }, [records, activeImage])
 
-  const totalAmount = useMemo(() => {
-    let sum = 0
-    for (const r of records) {
-      const amt = computePreviewAmount(r.quantity, r.unit_price) ?? r.amount
-      if (amt !== null && Number.isFinite(amt)) sum += amt
-    }
-    return Number(sum.toFixed(2))
-  }, [records])
-
   const focusImage = useCallback((imageId: number | null) => {
     if (imageId !== null && imageId !== activeImageId) {
       setActiveImageId(imageId)
@@ -403,12 +511,15 @@ export function AdminReviewPage() {
   const handleSelectImage = (imageId: number) => {
     setActiveImageId(imageId)
     setSelectedRecordId(null)
+    setActiveCellColIndex(null)
     setFocusTarget(null)
     setFocusedSheetField(null)
   }
 
-  const handleRowFocus = useCallback((recordId: number, imageId: number | null) => {
+  const handleRowFocus = useCallback((recordId: number, imageId: number | null, colIndex: number | null = null, autoZoom = false) => {
     setSelectedRecordId(recordId)
+    setActiveCellColIndex(colIndex)
+    if (autoZoom) setSpotlightAutoZoomSeq(seq => seq + 1)
     setFocusedSheetField(null)
     focusImage(imageId)
   }, [focusImage])
@@ -417,6 +528,9 @@ export function AdminReviewPage() {
     (ann: ReviewAnnotation, code?: string) => {
       focusImage(ann.image_id ?? null)
       setSelectedRecordId(ann.record_id ?? null)
+      const lowConfidence = code === 'LOW_CONFIDENCE' && records.find(row => row.id === ann.record_id)
+      setActiveCellColIndex(lowConfidence ? resolveLowConfidenceCellCol(lowConfidence) : dailyColumn(ann.field))
+      if (lowConfidence) setSpotlightAutoZoomSeq(seq => seq + 1)
       if (ann.record_id != null) {
         setAdminFilter('all')
         if (ann.image_id == null) setScope('all')
@@ -432,7 +546,7 @@ export function AdminReviewPage() {
         setFocusedSheetField(ann.field ?? null)
       }
     },
-    [focusImage],
+    [focusImage, records],
   )
 
   const moveToIssue = useCallback((step: 1 | -1) => {
@@ -448,51 +562,67 @@ export function AdminReviewPage() {
   const handleNextIssue = useCallback(() => moveToIssue(1), [moveToIssue])
   const handlePrevIssue = useCallback(() => moveToIssue(-1), [moveToIssue])
 
+  useRegisterShortcuts([
+    { id: 'help', keys: '?', label: '快捷键帮助', group: 'help' },
+    { id: 'issue', keys: 'Alt + ↓ / ↑', label: '下一处 / 上一处问题', group: 'issues', enabled: issueOptions.length > 0 },
+    { id: 'zoom', keys: '+ / -', label: '缩放原图', group: 'image', enabled: !!activeImage },
+    { id: 'rotate', keys: 'R', label: '旋转原图', group: 'image', enabled: !!activeImage },
+    { id: 'fit', keys: '0', label: '适应窗口', group: 'image', enabled: !!activeImage },
+    { id: 'switch', keys: '← →', label: '切换图片', group: 'image', enabled: images.length > 1 },
+  ])
   useEffect(
-    () => bindIssueShortcuts(handleNextIssue, handlePrevIssue),
-    [handleNextIssue, handlePrevIssue],
+    () => issueOptions.length ? bindIssueShortcuts(handleNextIssue, handlePrevIssue) : undefined,
+    [handleNextIssue, handlePrevIssue, issueOptions.length],
   )
 
   const handleBackToList = () => {
     navigate('/admin/submissions' + buildReturnSearch(fromSearch), {
-      state: { highlightId: submissionId },
+      state: { fromKey, returnUserId: user?.id, returnTargetId: submissionId,
+        returnOutcome: postReviewReceipt?.action, returnNumber: submission?.submission_no },
     })
   }
 
   const handleReview = async (action: 'approve' | 'reject') => {
-    if (!submission) return
+    if (!submission || submitting || conflictError || submission.version !== reviewVersion.current ||
+      (action === 'approve' && !canApprove)) return
     const comment = action === 'reject' ? reviewComment.trim() : approveComment.trim()
     if (action === 'reject' && !comment) {
       showToast('请填写退回原因', 'warning')
       return
     }
+    detailRequest.current++
     setSubmitting(true)
     try {
       const updated = await adminApi.reviewSubmission(submission.id, {
         action,
         review_comment: comment || undefined,
+        risk_acknowledgements: action === 'approve' ? requiredRiskKeys : undefined,
         version: submission.version,
         annotations: action === 'reject' && selectedAnnotations.length > 0 ? selectedAnnotations : undefined,
       })
-      setSubmission(updated)
+      guide.stopReplay()
+      void guide.refreshGuide()
+      applySubmission(updated)
       setConflictError(null)
       setRejectModalOpen(false)
       setApproveModalOpen(false)
       setReviewComment('')
       setApproveComment('')
       setSelectedAnnotationKeys([])
+      setPinnedCellAnnotations([])
       const receipt = { id: updated.id, submission_no: updated.submission_no, action }
-      pushRecentlyReviewed({ ...receipt, at: new Date().toISOString() })
+      pushRecentlyReviewed({ ...receipt, at: new Date().toISOString(), uploaderName: updated.uploader_name,
+        workDate: updated.work_date, totalAmount: sumRecordAmountsExact(updated.records) }, user?.id)
       setPostReviewReceipt(receipt)
-      showToast(action === 'approve' ? '已复核通过' : '已退回财务修改', 'success')
+      showToast(action === 'approve' ? '已审核通过' : '已退回财务修改', 'success')
       void refreshBadgeCount()
       void loadNeighbors()
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setConflictError(err.message || '该单据已被其他人修改，请重新加载最新版本后再提交')
-        showToast('版本冲突，请先重新加载最新版本', 'warning')
+        setAcceptedRiskList(null)
+        setConflictError(CONFLICT_MESSAGE)
       } else {
-        showToast(err instanceof ApiError ? err.message : '操作失败', 'error')
+        showToast(translateError(err), 'error')
       }
     } finally {
       setSubmitting(false)
@@ -500,54 +630,40 @@ export function AdminReviewPage() {
   }
 
   const handleReopen = async () => {
-    if (!submission) return
+    if (!submission || submitting || conflictError || submission.version !== reviewVersion.current) return
     const reason = reopenReason.trim()
     if (!reason) {
-      showToast('请填写撤销复核原因', 'warning')
+      showToast('请填写撤销审核原因', 'warning')
       return
     }
+    detailRequest.current++
     setSubmitting(true)
     try {
       const updated = await adminApi.reopenSubmission(submission.id, {
         reason,
         version: submission.version,
       })
-      setSubmission(updated)
+      applySubmission(updated)
       setConflictError(null)
       setReopenModalOpen(false)
       setReopenReason('')
-      removeRecentlyReviewed(updated.id)
+      removeRecentlyReviewed(updated.id, user?.id)
       setPostReviewReceipt({
         id: updated.id,
         submission_no: updated.submission_no,
         action: 'reopen',
       })
-      showToast('已撤销复核，单据恢复为待复核状态', 'success')
+      showToast('已撤销审核，单据恢复为待审核状态', 'success')
       void refreshBadgeCount()
       void loadNeighbors()
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setConflictError(err.message || '该单据已被其他人修改，请重新加载最新版本后再操作')
-        showToast('版本冲突，请先重新加载最新版本', 'warning')
+        setConflictError(CONFLICT_MESSAGE)
       } else {
-        showToast(err instanceof ApiError ? err.message : '撤销复核失败', 'error')
+        showToast(translateError(err), 'error')
       }
     } finally {
       setSubmitting(false)
-    }
-  }
-
-  const handleReprocessImage = async (imageId: number) => {
-    if (!submission || submission.status === 'approved') return
-    setReprocessingImageId(imageId)
-    try {
-      const updated = await adminApi.reprocessImage(submission.id, imageId)
-      setSubmission(updated)
-      showToast('已开始重新识别', 'success')
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '重新识别失败', 'error')
-    } finally {
-      setReprocessingImageId(null)
     }
   }
 
@@ -555,15 +671,20 @@ export function AdminReviewPage() {
     if (!submission) return
     setExportingFormat(format)
     try {
-      await adminApi.exportSingle(
+      if (user?.is_mock_mode && !confirmMockExport()) return
+      const receipt = await adminApi.exportSubmission(
         submission.id,
         format,
         submission.submission_no,
         includeNonApproved,
+        user?.is_mock_mode || undefined,
+        refreshUser,
       )
-      showToast(format === 'xlsx' ? '已开始导出 Excel' : '已开始导出 CSV', 'success')
+      showToast(formatExportReceipt(receipt), 'success', { duration: 6000 })
+      void loadNeighbors()
+      await loadDetail('reload')
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
+      showToast(translateError(err), 'error')
     } finally {
       setExportingFormat(null)
     }
@@ -579,8 +700,12 @@ export function AdminReviewPage() {
   }
 
   const handleReloadLatest = async () => {
-    await Promise.all([loadDetail({ silent: true }), loadNeighbors()])
-    showToast('已加载最新版本数据', 'info')
+    if (submitting) return
+    setSubmitting(true)
+    void loadNeighbors()
+    const detailOk = await loadDetail('conflict')
+    setSubmitting(false)
+    if (detailOk) showToast('已加载最新版本，请重新核实风险和定位批注后再决定', 'info')
   }
 
   if (loading || !submission) {
@@ -595,7 +720,10 @@ export function AdminReviewPage() {
   const meta = STATUS_META[submission.status]
   const isPending = submission.status === 'pending_review'
   const canReopen = submission.status === 'approved' || submission.status === 'rejected'
-  const canReprocess = submission.status !== 'approved'
+  const exportWarning = submission.export_stale
+    ? `旧导出工资表已失效，${submission.status === 'approved' ? '请立即' : '重新通过后须'}重新导出并替换旧文件。`
+    : '撤销重开后旧导出工资表立即失效，重新通过后须重新导出并替换旧文件。'
+  const nextInQueue = neighbors?.next_in_queue_id
   const currentIssue = activeIssueIndex >= 0 ? navigationIssues[activeIssueIndex] : null
 
   return (
@@ -620,7 +748,7 @@ export function AdminReviewPage() {
                 disabled={!neighbors?.prev_id}
                 onClick={() =>
                   neighbors?.prev_id &&
-                  navigate(`/admin/submissions/${neighbors.prev_id}`, { state: { fromSearch } })
+                  navigate(`/admin/submissions/${neighbors.prev_id}`, { state: { fromSearch, fromKey } })
                 }
                 className="inline-flex items-center gap-0.5 px-2 py-1 text-slate-700 hover:bg-white disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
               >
@@ -633,7 +761,7 @@ export function AdminReviewPage() {
                 disabled={!neighbors?.next_id}
                 onClick={() =>
                   neighbors?.next_id &&
-                  navigate(`/admin/submissions/${neighbors.next_id}`, { state: { fromSearch } })
+                  navigate(`/admin/submissions/${neighbors.next_id}`, { state: { fromSearch, fromKey } })
                 }
                 className="inline-flex items-center gap-0.5 px-2 py-1 text-slate-700 hover:bg-white disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
               >
@@ -646,7 +774,10 @@ export function AdminReviewPage() {
             <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums whitespace-nowrap">
               {submission.submission_no}
             </span>
-            <Badge tone={meta.tone}>{meta.label}</Badge>
+            <Badge tone={meta.tone}>{isPending ? '待审核' : meta.label}</Badge>
+            <ExportStatus submission={submission} />
+            {neighbors && <Badge tone="slate">当前筛选 · 剩 {formatNumber(neighbors.remaining_in_queue ?? neighbors.remaining_pending_count)} 单</Badge>}
+            {queueFailed && <Button variant="outline" size="xs" onClick={() => void loadNeighbors()}>队列 — 重试</Button>}
 
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-slate-500">
               <span className="whitespace-nowrap">
@@ -655,8 +786,8 @@ export function AdminReviewPage() {
               </span>
               <span className="tabular-nums whitespace-nowrap">· 日期 {formatWorkDate(submission.work_date, 'full')}</span>
               <span className="tabular-nums whitespace-nowrap">
-                · 合计{' '}
-                <strong className="font-semibold text-blue-700">{formatMoney(totalAmount)}</strong>
+                · 整单合计{' '}
+                <strong className="font-semibold text-blue-700">{money(whole.current)}</strong>
               </span>
               <span className="hidden tabular-nums whitespace-nowrap xl:inline">
                 · 提交 {formatDateTime(submission.submitted_at)}
@@ -711,7 +842,7 @@ export function AdminReviewPage() {
                 <span className="h-4 w-px bg-slate-200" />
                 <Button variant="outline" size="sm" onClick={() => setReopenModalOpen(true)}>
                   <CornerUpLeft className="h-3.5 w-3.5" />
-                  撤销复核
+                  撤销重开
                 </Button>
               </>
             )}
@@ -719,32 +850,77 @@ export function AdminReviewPage() {
             {isPending && (
               <>
                 <span className="h-4 w-px bg-slate-200" />
+                {pinnedCellAnnotations.length > 0 && <Badge tone="rose">已标记 {pinnedCellAnnotations.length} 处定位</Badge>}
                 <Button variant="danger-outline" size="sm" onClick={() => setRejectModalOpen(true)}>
                   <XCircle className="h-3.5 w-3.5" />
                   退回修改
                 </Button>
-                <Button variant="emerald" size="sm" onClick={() => setApproveModalOpen(true)}>
+                <Button variant="emerald" size="sm" disabled={!!blocked || submitting} title={blocked || undefined}
+                  onClick={() => { setAcceptedRiskList(null); setApproveModalOpen(true) }}>
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  复核通过
+                  审核通过
                 </Button>
               </>
             )}
           </div>
         </div>
 
+        <div className="flex h-10 shrink-0 items-center gap-3 overflow-x-auto border-b border-blue-100 bg-blue-50 px-4 text-xs whitespace-nowrap tabular-nums text-slate-800">
+          <div className="flex rounded border border-blue-200 bg-white">
+            {(['all', 'current'] as const).map(value => (
+              <button key={value} type="button" aria-pressed={scope === value} onClick={() => setScope(value)}
+                disabled={value === 'current' && !activeImage}
+                className="rounded px-2 py-1 aria-pressed:bg-blue-700 aria-pressed:text-white disabled:opacity-50">
+                {value === 'all' ? '整单' : '当前图'}
+              </button>
+            ))}
+          </div>
+          <span>OCR 原算 {money(summary.original)} → 当前金额 <strong>{money(summary.current)}</strong>（净变动 {money(summary.net, true)}）</span>
+          <span>｜人工变动 {summary.edited} 条</span>
+          <button type="button" disabled={!summary.target} className="text-blue-700 hover:underline disabled:text-slate-500"
+            onClick={() => {
+              const row = summary.target
+              if (row) handleFocusAnnotation({ image_id: row.image_id, record_id: row.id, message: '最大单笔异动' })
+            }}>｜最大单笔异动 {money(summary.largest, true)} {summary.target && '↗'}</button>
+          <span>｜整单待签收 {risks.length} 项</span>
+        </div>
+        {submission.status !== 'approved' && submission.rule_change_notice?.trim() && (
+          <div role="status" className="shrink-0 border-b border-blue-100 bg-blue-50 px-4 py-1 text-xs text-blue-800">
+            {displaySystemText(submission.rule_change_notice)}
+          </div>
+        )}
+        {isPending && !conflictError && blocked && <div role="alert" className="shrink-0 bg-rose-50 px-4 py-1 text-xs text-rose-800">
+          {blocked}，暂不能通过。{hasProcessingImages && '请等待识别完成。'}{!!(failed || errors) && '请退回修改，由财务处理后重新提交。'}
+        </div>}
+        {isPending && !blocked && risks.length > 0 && <p className="shrink-0 bg-amber-50 px-4 py-1 text-xs text-amber-900">
+          {whole.net !== 0n && `整单净变动 ${money(whole.net, true)}。`}请在「审核通过」中核实并签收全部风险项，未签收不能通过。
+        </p>}
+
+        {(submission.export_stale || (canReopen && submission.exported_at)) && (
+          <div role="alert" className="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-1 text-xs font-medium text-rose-900">{exportWarning}</div>
+        )}
+
         {/* Conflict banner (HTTP 409) */}
         {conflictError && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-300 bg-rose-50 px-4 py-2 text-xs text-rose-950">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
               <span className="font-semibold">数据版本冲突</span>
-              <span>{conflictError}（审核意见已保留）</span>
+              <span role="alert">{conflictError}</span>
             </div>
             <Button variant="outline" size="xs" onClick={() => void handleReloadLatest()}>
               <RefreshCw className="h-3.5 w-3.5" />
               重新加载最新版本
             </Button>
           </div>
+        )}
+
+        {!isPending && (approveComment || reviewComment) && (
+          <details className="max-h-32 shrink-0 overflow-auto bg-amber-50 px-4 py-2 text-xs text-amber-950">
+            <summary className="cursor-pointer">工单状态已变化，查看保留的未提交意见</summary>
+            {approveComment && <p className="whitespace-pre-wrap wrap-anywhere">审核意见：{approveComment}</p>}
+            {reviewComment && <p className="whitespace-pre-wrap wrap-anywhere">退回原因：{reviewComment}</p>}
+          </details>
         )}
 
         {/* Post-review receipt banner */}
@@ -762,21 +938,29 @@ export function AdminReviewPage() {
               </span>
             </div>
             <div className="flex items-center gap-2">
-              {neighbors?.next_pending_id != null && (
+              {neighbors && nextInQueue != null && (
                 <Button
                   variant="primary"
                   size="xs"
                   onClick={() =>
-                    navigate(`/admin/submissions/${neighbors.next_pending_id!}`, {
-                      state: { fromSearch },
+                    navigate(`/admin/submissions/${nextInQueue}`, {
+                      state: { fromSearch, fromKey },
                     })
                   }
                 >
                   <span>
-                    继续复核下一待审（剩余 {formatNumber(neighbors.remaining_pending_count)} 单）
+                    继续审核当前队列（剩余 {formatNumber(neighbors.remaining_in_queue)} 单）
                   </span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Button>
+              )}
+              {postReviewReceipt.action !== 'reopen' && neighbors?.remaining_in_queue === 0 && (
+                <span>当前队列已清空，全局剩余 {formatNumber(neighbors.remaining_global_pending)} 单待审核。
+                  {neighbors.remaining_global_pending != null && neighbors.remaining_global_pending > 0 && (
+                    <>是否切换到全局队列？ <Button variant="primary" size="xs"
+                      onClick={() => navigate('/admin/submissions?status=pending_review')}>切换到全局待审核</Button></>
+                  )}
+                </span>
               )}
               <Button variant="outline" size="xs" onClick={handleBackToList}>
                 返回列表
@@ -790,23 +974,18 @@ export function AdminReviewPage() {
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800">
             <div className="flex flex-wrap items-center gap-2">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-              <span className="font-semibold">复核通过</span>
+              <span className="font-semibold">审核通过</span>
               <span className="tabular-nums">
                 {submission.reviewer_name || EMPTY} · {formatDateTime(submission.reviewed_at)}
               </span>
               {submission.review_comment && <span>· 意见：{submission.review_comment}</span>}
-              {submission.exported_at && (
-                <Badge tone="emerald" size="xs" className="tabular-nums">
-                  已导出 {formatDateTime(submission.exported_at)}
-                </Badge>
-              )}
             </div>
           </div>
         )}
         {submission.status === 'rejected' && (
           <div className="flex shrink-0 items-center gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
-            <span className="font-semibold">已退回修改</span>
+            <span className="font-semibold">已退回</span>
             <span className="tabular-nums">
               {submission.reviewer_name || EMPTY} · {formatDateTime(submission.reviewed_at)}
             </span>
@@ -837,17 +1016,28 @@ export function AdminReviewPage() {
         )}
 
         <SplitPane
+          storageKey="worklog_split_admin"
+          minLeftPx={340}
+          minRightPx={660}
           defaultRatio={45}
           left={
             <ImageViewer
               images={images}
               activeImageId={activeImage?.id ?? null}
               onSelectImage={handleSelectImage}
+              activeRecordId={selectedRecordId}
+              activeCellColIndex={activeCellColIndex}
+              spotlightAutoZoomSeq={spotlightAutoZoomSeq}
+              onSelectRecordByImageClick={recordId => {
+                setSelectedRecordId(recordId)
+                setActiveCellColIndex(null)
+                setFocusedSheetField(null)
+                if (!visibleRecords.some(row => row.id === recordId)) setAdminFilter('all')
+                setFocusTarget({ recordId, seq: Date.now() })
+              }}
               flashSeq={flashSeq}
               records={records}
               editable={false}
-              onReprocessImage={canReprocess ? handleReprocessImage : undefined}
-              reprocessingImageId={reprocessingImageId}
             />
           }
           right={
@@ -859,13 +1049,33 @@ export function AdminReviewPage() {
                 onScopeChange={setScope}
                 currentImageRecordCount={currentImageRecordCount}
                 totalRecordCount={records.length}
-                readOnly
+                displayedRecords={visibleRecords}
+                readOnly={true}
                 adminFilter={adminFilter}
-                onAdminFilterChange={setAdminFilter}
-                editedCount={filterCounts.edited}
-                adminIssueCount={filterCounts.issues}
+                onAdminFilterChange={filter => { setAdminFilter(filter); onFilterChange(filter) }}
+                editedCount={summary.edited}
+                adminIssueCount={scopedRecords.filter(recordHasFlagIssue).length}
+                priceNoticeSlot={<>
+                  <span className="text-xs text-slate-600">明细：{scope === 'all' ? '整单' : '当前图'} · 校验：整单</span>
+                  <PriceLibraryNotice readOnly records={scopedRecords} recordIssues={submission.validation.record_issues} />
+                </>}
               />
-              <PriceLibraryNotice recordIssues={submission.validation?.record_issues} />
+
+              {rateNotices.length > 0 && <div className="max-h-20 shrink-0 overflow-auto border-b border-amber-200 bg-amber-50 px-3 text-xs">
+                {missingRate && !guide.loading && !guide.loadFailed && !guide.skipped && !guide.hasSeenHint('missing-rate') && (
+                  <div className="flex items-center justify-between gap-2 text-amber-950">
+                    <span>缺少工价？核实后可<button type="button" className="min-h-8 text-wl-strong underline"
+                      onClick={() => { guide.markHintSeen('missing-rate'); setRateReference(missingRate) }}>就地补录工价</button>。</span>
+                    <button type="button" className="min-h-8 hover:underline" onClick={() => guide.markHintSeen('missing-rate')}>知道了</button>
+                  </div>
+                )}
+                {rateNotices.map((rate, i) => (
+                  <div key={i} className="flex items-center justify-between gap-2 py-1">
+                    <span className="wrap-anywhere">{rate.product_key} / {processLabels[rate.process_type]} / {rate.workshop || '通用'}</span>
+                    <button type="button" className="shrink-0 text-blue-700 hover:underline" onClick={() => setRateReference(rate)}>去补录/核对工价 ▸</button>
+                  </div>
+                ))}
+              </div>}
 
               {/* Issue navigation strip for admin review */}
               {navigationIssues.length > 0 && (
@@ -906,6 +1116,18 @@ export function AdminReviewPage() {
                 </div>
               )}
 
+              {activeImage?.ocr_status === 'manual' && (
+                <div className="flex shrink-0 items-start gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700">
+                  <Badge tone="slate">图 {images.indexOf(activeImage) + 1} · 手工录入</Badge>
+                  {activeImage.ocr_error?.trim() && (
+                    <details key={activeImage.id} className="min-w-0 flex-1">
+                      <summary className="cursor-pointer text-blue-700">查看原始识别失败信息</summary>
+                      <p className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap wrap-anywhere">{activeImage.ocr_error}</p>
+                    </details>
+                  )}
+                </div>
+              )}
+
               {scope === 'current' && activeImage && (
                 <SheetHeaderCard
                   image={activeImage}
@@ -916,6 +1138,9 @@ export function AdminReviewPage() {
 
               <RecordTable
                 mode="readonly"
+                onPinCellIssue={isPending ? handlePinCellIssue : undefined}
+                pinnedCellKeys={isPending ? pinnedCellKeys : undefined}
+                onOpenDuplicateSubmission={id => window.open(`/admin/submissions/${id}`, '_blank', 'noopener,noreferrer')}
                 lowConfidenceThreshold={submission.validation.thresholds.ocr_low_confidence}
                 images={images}
                 activeImageId={activeImage?.id ?? null}
@@ -929,6 +1154,18 @@ export function AdminReviewPage() {
             </>
           }
         />
+
+        {rateReference && <MasterDataQuickDrawer reference={rateReference} approved={submission.status === 'approved'}
+          onClose={() => setRateReference(null)} onSaved={() => {
+            setRateReference(null)
+            setSubmitting(true)
+            showToast('工价已保存，正在重新校验单据', 'success')
+            void loadNeighbors()
+            void loadDetail('reload').then(ok => {
+              if (!ok) setConflictError('工价已保存，单据重新校验失败，请重新加载')
+              setSubmitting(false)
+            })
+          }} />}
 
         {/* Reject modal with structured issue annotations */}
         <Modal
@@ -948,10 +1185,10 @@ export function AdminReviewPage() {
               <Button
                 variant="danger"
                 onClick={() => void handleReview('reject')}
-                disabled={!reviewComment.trim()}
+                disabled={!!conflictError || !reviewComment.trim()}
                 loading={submitting}
               >
-                确认退回
+                确认退回修改
               </Button>
             </>
           }
@@ -965,19 +1202,19 @@ export function AdminReviewPage() {
             </div>
           )}
 
+          <p className="mb-3 text-sm text-slate-700">退回后财务需按原因修改并重新提交。请写明问题和修改要求。</p>
           <div className="mb-2.5 flex flex-wrap gap-1.5">
             {REJECT_PHRASES.map((phrase) => (
               <button
                 key={phrase}
                 type="button"
-                onClick={() =>
-                  setReviewComment((prev) =>
-                    prev.trim() ? `${prev.trim()}；${phrase}` : phrase,
-                  )
-                }
+                aria-pressed={reviewComment.includes(phrase)}
+                onClick={() => setReviewComment(prev => prev.includes(phrase)
+                  ? prev.split(phrase).join('').replace(/；{2,}/g, '；').trim().replace(/^；|；$/g, '')
+                  : [prev.trim(), phrase].filter(Boolean).join('；'))}
                 className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
               >
-                + {phrase}
+                {reviewComment.includes(phrase) ? '−' : '+'} {phrase}
               </button>
             ))}
           </div>
@@ -991,18 +1228,18 @@ export function AdminReviewPage() {
             className="w-full rounded-md border border-slate-300 p-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20"
           />
 
-          {issueOptions.length > 0 && (
+          {annotationOptions.length > 0 && (
             <div className="mt-3">
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-700">
                   定位批注（可选）
                 </span>
                 <span className="text-slate-400 tabular-nums">
-                  已选 {formatNumber(selectedAnnotationKeys.length)} / {formatNumber(issueOptions.length)}
+                  已选 {formatNumber(selectedAnnotations.length)} / {formatNumber(annotationOptions.length)}
                 </span>
               </div>
               <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/60 p-2">
-                {issueOptions.map((opt) => {
+                {annotationOptions.map((opt) => {
                   const checked = selectedAnnotationKeys.includes(opt.key)
                   return (
                     <label
@@ -1036,7 +1273,7 @@ export function AdminReviewPage() {
         <Modal
           open={approveModalOpen}
           onClose={() => !submitting && setApproveModalOpen(false)}
-          title="确认复核通过"
+          title="确认审核通过"
           footer={
             <>
               <Button
@@ -1048,6 +1285,7 @@ export function AdminReviewPage() {
               </Button>
               <Button
                 variant="emerald"
+                disabled={!canApprove}
                 onClick={() => void handleReview('approve')}
                 loading={submitting}
               >
@@ -1072,10 +1310,22 @@ export function AdminReviewPage() {
             </strong>{' '}
             （共 {formatNumber(images.length)} 张单据 · {formatNumber(records.length)} 条明细 · 合计{' '}
             <strong className="font-semibold text-blue-700 tabular-nums">
-              {formatMoney(totalAmount)}
+              {money(whole.current)}
             </strong>
             ）与原图核对无误？
           </p>
+          {blocked && <p role="alert" className="mb-2 text-sm text-rose-700">无法通过：{blocked}</p>}
+          {risks.length > 0 && <div className="mb-3 rounded-md bg-amber-50 p-3 text-sm text-amber-950">
+            <strong>整单风险清单（{risks.length} 项）</strong>
+            <p>请逐项核实净变动或提醒，未签收不能通过；有误请退回修改。</p>
+            <ol className="my-2 max-h-48 list-decimal space-y-1 overflow-y-auto pl-5 text-xs">
+              {risks.map((risk, i) => <li key={i}>{risk}</li>)}
+            </ol>
+            <label className="flex items-center gap-2 font-medium">
+              <input type="checkbox" checked={riskAccepted} disabled={submitting || !!conflictError} onChange={e => setAcceptedRiskList(e.target.checked ? riskList : null)} />
+              我已核对上述风险确认放行
+            </label>
+          </div>}
           <textarea
             rows={3}
             value={approveComment}
@@ -1089,7 +1339,7 @@ export function AdminReviewPage() {
         <Modal
           open={reopenModalOpen}
           onClose={() => !submitting && setReopenModalOpen(false)}
-          title="撤销复核（重开待审）"
+          title="撤销重开"
           footer={
             <>
               <Button
@@ -1102,10 +1352,10 @@ export function AdminReviewPage() {
               <Button
                 variant="danger"
                 onClick={() => void handleReopen()}
-                disabled={!reopenReason.trim()}
+                disabled={!!conflictError || !reopenReason.trim()}
                 loading={submitting}
               >
-                确认撤销复核
+                确认撤销重开
               </Button>
             </>
           }
@@ -1119,25 +1369,24 @@ export function AdminReviewPage() {
             </div>
           )}
 
-          {submission.exported_at && (
+          {(submission.export_stale || submission.exported_at) && (
             <div className="mb-3 flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
               <div>
-                <p className="font-semibold">该单据已导出</p>
-                <p className="mt-0.5">撤销后请通知财务重新导出。</p>
+                <p className="font-semibold">{submission.export_stale ? '数据已变更，请重新导出' : '该单据已导出'}</p>
+                <p className="mt-0.5">若曾正式导出，旧导出工资表立即失效，重新通过后须重新导出并替换旧文件。</p>
               </div>
             </div>
           )}
 
           <p className="mb-2.5 text-xs text-slate-600">
-            撤销后，单据 <strong className="font-mono text-slate-900 tabular-nums">{submission.submission_no}</strong>{' '}
-            将恢复为待复核。
+            工单 <strong className="font-mono text-slate-900 tabular-nums">{submission.submission_no}</strong> 重开后回到待审核状态。
           </p>
           <textarea
             rows={3}
             value={reopenReason}
             onChange={(e) => setReopenReason(e.target.value)}
-            placeholder="撤销复核原因（必填）"
+            placeholder="撤销审核原因（必填）"
             data-autofocus
             className="w-full rounded-md border border-slate-300 p-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
           />
@@ -1172,7 +1421,7 @@ export function AdminReviewPage() {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <div>
               <p className="font-mono font-semibold tabular-nums">{submission.submission_no}</p>
-              <p className="mt-1">该单据未通过复核，仍要导出？</p>
+              <p className="mt-1">该单据未通过审核，仍要导出？</p>
             </div>
           </div>
         </Modal>

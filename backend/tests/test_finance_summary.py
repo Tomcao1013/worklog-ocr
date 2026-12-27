@@ -87,7 +87,9 @@ def test_finance_summary_queues_and_month_totals(test_env):
                 f"R{i}",
                 "rejected",
                 reviewed_at=datetime(2026, 12, day, tzinfo=UTC),
-                review_comment=f"退回原因 {i}",
+                review_comment=f" \n 退回原因 {i}  \r\n请核实数量 ",
+                remark="二车间夜班",
+                records=[WorkRecord(amount=Decimal("2.05")), WorkRecord(amount=Decimal("1.10"))],
             )
         add("R-other", "rejected", user=other, reviewed_at=datetime(2026, 12, 7, tzinfo=UTC))
         add(
@@ -127,7 +129,7 @@ def test_finance_summary_queues_and_month_totals(test_env):
 
     resp = client.get(
         f"/api/finance/submissions/{exported.id}/export",
-        params={"format": "csv"},
+        params={"format": "csv", "confirm_mock": True},
         headers=finance_h,
     )
     assert resp.status_code == 200, resp.text
@@ -136,7 +138,12 @@ def test_finance_summary_queues_and_month_totals(test_env):
     data = resp.json()
     assert data["rejected_count"] == 6
     assert [s["submission_no"] for s in data["rejected"]] == ["R5", "R3", "R1", "R4", "R0"]
-    assert data["rejected"][0]["review_comment"] == "退回原因 5"
+    assert data["recent"] == []
+    first = data["rejected"][0]
+    assert first["review_comment"] == " \n 退回原因 5  \r\n请核实数量 "
+    assert first["review_comment_summary"] == "退回原因 5"
+    assert first["remark"] == "二车间夜班"
+    assert first["total_amount"] == 3.15
     assert data["draft_count"] == 1
     assert [s["submission_no"] for s in data["drafts"]] == ["D1"]
     assert data["drafts"][0]["image_count"] == 1
@@ -155,6 +162,35 @@ def test_finance_summary_queues_and_month_totals(test_env):
     assert prev.json()["month"]["approved_amount"] == 100
 
 
+def test_recent_is_owner_only_across_months_and_hidden_with_open_work(test_env):
+    client, Session = test_env
+    headers = _login(client, "finance1", "finance123")
+    with Session() as db:
+        owner = db.query(User).filter_by(username="finance1").one()
+        other = db.query(User).filter_by(username="finance2").one()
+        for i, day in enumerate((3, 2, 2, 2, 1, 4)):
+            db.add(Submission(
+                submission_no=f"A{i}", uploader_id=other.id if i == 5 else owner.id,
+                status="approved", work_date=date(2026, 11, day),
+                updated_at=datetime(2026, 12, day, tzinfo=UTC), review_comment=" \n ",
+                records=[WorkRecord(amount=Decimal("5.75"))],
+            ))
+        db.add(Submission(submission_no="other", uploader_id=other.id, work_date=date.today()))
+        db.commit()
+
+    url = "/api/finance/summary?month=2026-12"
+    data = client.get(url, headers=headers).json()
+    assert data["month"]["approved_count"] == data["draft_count"] == 0
+    assert [row["submission_no"] for row in data["recent"]] == ["A0", "A3", "A2"]
+    assert all(row["total_amount"] == 5.75 and row["review_comment_summary"] is None
+               for row in data["recent"])
+    with Session() as db:
+        for state in ("draft", "pending_review"):
+            db.add(Submission(submission_no=state, uploader_id=owner.id, work_date=date.today(), status=state))
+            db.commit()
+            assert client.get(url, headers=headers).json()["recent"] == []
+
+
 def test_finance_summary_empty_and_invalid_month(test_env):
     client, _ = test_env
     headers = _login(client, "finance1", "finance123")
@@ -167,6 +203,7 @@ def test_finance_summary_empty_and_invalid_month(test_env):
         "rejected": [],
         "drafts": [],
         "pending": [],
+        "recent": [],
         "month": {
             "month": datetime.now().astimezone().strftime("%Y-%m"),
             "approved_count": 0,

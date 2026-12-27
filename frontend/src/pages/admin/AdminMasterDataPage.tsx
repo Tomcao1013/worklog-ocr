@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Download,
   FileSpreadsheet,
-  Loader2,
   Pencil,
   Plus,
   Search,
@@ -15,7 +14,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { ApiError } from '../../api/client'
-import { masterDataApi } from '../../api/endpoints'
+import { financeApi, masterDataApi } from '../../api/endpoints'
 import type {
   Employee,
   ExportFormat,
@@ -27,12 +26,14 @@ import type {
   VocabCategory,
   VocabType,
 } from '../../api/types'
+import { PageFrame } from '../../components/layout/PageFrame'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { EmptyState } from '../../components/ui/EmptyState'
 import { Modal } from '../../components/ui/Modal'
 import { SortableTh } from '../../components/ui/SortableTh'
 import { useToast } from '../../components/ui/Toast'
+import { testAliasRule } from '../../utils/aliasRuleTester'
 import { EMPTY, formatDateTime, formatNumber, formatUnitPrice } from '../../utils/format'
 
 type TabKey = 'employees' | 'piece_rates' | 'vocabularies'
@@ -50,9 +51,9 @@ function defaultOrder(key: string): SortOrder {
 }
 
 const ROW_ACTIONS = {
-  enable: { label: '启用', message: '启用后会出现在新单据中。' },
-  disable: { label: '停用', message: '停用后不会出现在新单据中。' },
-  delete: { label: '删除', message: '删除后无法恢复。被单据引用的记录不能删除。' },
+  enable: { label: '启用', message: '新工单将可使用这条资料。' },
+  disable: { label: '停用', message: '新工单将不再使用这条资料。' },
+  delete: { label: '删除', message: '记录将无法恢复，已被工单引用的记录不能删除。' },
 }
 
 const PROCESS_LABELS: Record<ProcessType, { label: string; tone: 'blue' | 'emerald' | 'violet' }> = {
@@ -113,18 +114,30 @@ const CSV_TEMPLATES: Record<TabKey, { filename: string; content: string }> = {
   },
 }
 
-function downloadCsvTemplate(tab: TabKey) {
-  const tpl = CSV_TEMPLATES[tab]
-  const blob = new Blob([`\uFEFF${tpl.content}\n`], { type: 'text/csv;charset=utf-8;' })
+function downloadCsv({ filename, content }: { filename: string; content: string }) {
+  const blob = new Blob([`\uFEFF${content}\n`], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = tpl.filename
+  link.download = filename
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
+
+function downloadImportErrors(rows: ImportRowResult[]) {
+  const cell = (value: string) => {
+    const safe = /^\s*[=+@-]/.test(value) ? `'${value}` : value
+    return `"${safe.replace(/"/g, '""')}"`
+  }
+  downloadCsv({
+    filename: '导入错误行.csv',
+    content: ['行号,标识,错误原因', ...rows.map(r => `${r.row},${cell(r.key)},${cell(r.message)}`)].join('\r\n'),
+  })
+}
+
+const RATE_PRIORITY = '匹配优先级：车间专用工价 > 通用工价（留空）'
 
 export function AdminMasterDataPage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -161,6 +174,11 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const [keywordInput, setKeywordInput] = useState('')
   const [keyword, setKeyword] = useState('')
 
+  const api = masterDataApi[activeTab === 'piece_rates' ? 'pieceRates' : activeTab]
+  const [workshopFilter, setWorkshopFilter] = useState('')
+  const [employeeWorkshops, setEmployeeWorkshops] = useState<string[]>([])
+  const [loadFailed, setLoadFailed] = useState(false)
+
   // Filters & pagination
   const [activeFilter, setActiveFilter] = useState<'all' | 'active' | 'inactive'>('all')
   const [rateProcessFilter, setRateProcessFilter] = useState<ProcessType | ''>('')
@@ -177,12 +195,29 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const [pieceRates, setPieceRates] = useState<PieceRate[]>([])
   const [vocabularies, setVocabularies] = useState<SpecVocabulary[]>([])
 
+  const workshops = new Set([...employeeWorkshops, ...employees.map(e => e.workshop), ...pieceRates.map(r => r.workshop)].filter(Boolean))
+
+  useEffect(() => {
+    if (activeTab === 'vocabularies') return
+    let cancelled = false
+    financeApi.listActiveEmployees().then(rows => {
+      if (!cancelled) setEmployeeWorkshops([...new Set(rows.map(row => row.workshop).filter(Boolean))])
+    }).catch(() => {
+      if (!cancelled) showToast('车间联想列表加载失败，仍可手动输入', 'warning')
+    })
+    return () => { cancelled = true }
+  }, [activeTab, revision, showToast])
+
   // Import & Export state
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [importing, setImporting] = useState(false)
   const [confirmingImport, setConfirmingImport] = useState(false)
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null)
   const [importPreview, setImportPreview] = useState<MasterDataImportResult | null>(null)
+  const [previewFilter, setPreviewFilter] = useState('all')
+  const errorRows = importPreview?.rows.filter(r => r.action === 'error') ?? []
+  const validCount = importPreview ? importPreview.created + importPreview.updated : 0
+  const previewRows = importPreview?.rows.filter(r => previewFilter === 'all' || r.action === previewFilter) ?? []
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
 
   // Modal state
@@ -193,7 +228,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const [editingEmp, setEditingEmp] = useState<Employee | null>(null)
   const [empCode, setEmpCode] = useState('')
   const [empName, setEmpName] = useState('')
-  const [empWorkshop, setEmpWorkshop] = useState('毛条车间')
+  const [empWorkshop, setEmpWorkshop] = useState('')
   const [empActive, setEmpActive] = useState(true)
 
   // PieceRate modal
@@ -213,6 +248,9 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const [vocabCategory, setVocabCategory] = useState<VocabCategory>('product')
   const [vocabRawPattern, setVocabRawPattern] = useState('')
   const [vocabCanonical, setVocabCanonical] = useState('')
+  const [sample, setSample] = useState('')
+  const trial = useMemo(() => vocabType === 'alias_rule' ? testAliasRule(vocabRawPattern, vocabCanonical, sample) : null,
+    [vocabType, vocabRawPattern, vocabCanonical, sample])
   const [vocabPriority, setVocabPriority] = useState('100')
   const [vocabActive, setVocabActive] = useState(true)
 
@@ -234,12 +272,40 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
     return () => window.clearTimeout(t)
   }, [keywordInput])
 
+  const filters = useMemo(() => ({
+    q: keyword || undefined,
+    is_active: activeFilter === 'all' ? undefined : activeFilter === 'active',
+    workshop: workshopFilter.trim() || undefined,
+    process_type: rateProcessFilter || undefined,
+    vocab_type: vocabTypeFilter || undefined,
+    category: vocabCategoryFilter || undefined,
+  }), [keyword, activeFilter, workshopFilter, rateProcessFilter, vocabTypeFilter, vocabCategoryFilter])
+  const selectedFilters = [
+    keyword && `搜索：${keyword}`,
+    activeFilter !== 'all' && `状态：${activeFilter === 'active' ? '启用' : '停用'}`,
+    filters.workshop && `车间：${filters.workshop}`,
+    rateProcessFilter && `工序：${PROCESS_LABELS[rateProcessFilter].label}`,
+    vocabTypeFilter && `类型：${VOCAB_TYPE_LABELS[vocabTypeFilter].label}`,
+    vocabCategoryFilter && `分类：${CATEGORY_LABELS[vocabCategoryFilter]}`,
+  ].filter(Boolean)
+  const hasFilters = selectedFilters.length > 0
+  const clearFilters = () => {
+    setKeywordInput('')
+    setKeyword('')
+    setActiveFilter('all')
+    setWorkshopFilter('')
+    setRateProcessFilter('')
+    setVocabTypeFilter('')
+    setVocabCategoryFilter('')
+    setPage(1)
+  }
+
   const loadData = useCallback(async () => {
     const seq = ++reqSeq.current
     setLoading(true)
+    setLoadFailed(false)
     const params = {
-      keyword: keyword || undefined,
-      is_active: activeFilter === 'all' ? undefined : activeFilter === 'active',
+      ...filters,
       page,
       page_size: PAGE_SIZE,
       sort,
@@ -253,19 +319,12 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
         setEmployees(res.items)
         total = res.total
       } else if (activeTab === 'piece_rates') {
-        const res = await masterDataApi.pieceRates.list({
-          ...params,
-          process_type: rateProcessFilter || undefined,
-        })
+        const res = await masterDataApi.pieceRates.list(params)
         if (seq !== reqSeq.current) return
         setPieceRates(res.items)
         total = res.total
       } else {
-        const res = await masterDataApi.vocabularies.list({
-          ...params,
-          vocab_type: vocabTypeFilter || undefined,
-          category: vocabCategoryFilter || undefined,
-        })
+        const res = await masterDataApi.vocabularies.list(params)
         if (seq !== reqSeq.current) return
         setVocabularies(res.items)
         total = res.total
@@ -276,7 +335,9 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       }
     } catch (err) {
       if (seq !== reqSeq.current) return
-      showToast(err instanceof ApiError ? err.message : '加载主数据失败', 'error')
+      setLoadFailed(true)
+      setTotal(0)
+      showToast(err instanceof ApiError ? err.message : '加载基础资料失败', 'error')
     } finally {
       if (seq === reqSeq.current) setLoading(false)
     }
@@ -284,11 +345,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
     activeTab,
     sort,
     order,
-    keyword,
-    activeFilter,
-    rateProcessFilter,
-    vocabTypeFilter,
-    vocabCategoryFilter,
+    filters,
     page,
     showToast,
   ])
@@ -318,7 +375,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       setEditingEmp(null)
       setEmpCode('')
       setEmpName('')
-      setEmpWorkshop('毛条车间')
+      setEmpWorkshop('')
       setEmpActive(true)
       setEmpModalOpen(true)
     } else if (activeTab === 'piece_rates') {
@@ -334,6 +391,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       setEditingVocab(null)
       setVocabType('hint_term')
       setVocabCategory('product')
+      setSample('')
       setVocabRawPattern('')
       setVocabCanonical('')
       setVocabPriority('100')
@@ -364,6 +422,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
     setEditingVocab(vocab)
     setVocabType(vocab.vocab_type)
     setVocabCategory(vocab.category)
+    setSample('')
     setVocabRawPattern(vocab.raw_pattern)
     setVocabCanonical(vocab.canonical_value || '')
     setVocabPriority(String(vocab.priority))
@@ -382,13 +441,24 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       const payload = {
         emp_code: empCode.trim(),
         name: empName.trim(),
-        workshop: empWorkshop.trim() || '毛条车间',
+        workshop: empWorkshop.trim(),
       }
       if (editingEmp) {
         await masterDataApi.employees.update(editingEmp.id, payload)
         showToast('员工信息已更新', 'success')
       } else {
-        await masterDataApi.employees.create({ ...payload, is_active: empActive })
+        const created = await masterDataApi.employees.create({ ...payload, is_active: empActive })
+        // 新增接口仍会给空车间补默认值，编辑接口允许显式清空。
+        if (!payload.workshop && created.workshop) {
+          try {
+            await masterDataApi.employees.update(created.id, { workshop: '' })
+          } catch (err) {
+            setEditingEmp(created)
+            setRevision(value => value + 1)
+            showToast(`员工已新增，清空车间失败，请重新保存：${err instanceof ApiError ? err.message : '请求失败'}`, 'error')
+            return
+          }
+        }
         showToast('已新增员工记录', 'success')
       }
       setEmpModalOpen(false)
@@ -479,7 +549,6 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const handleConfirmDelete = async () => {
     if (!deleteTarget || !action) return
     const { id, mode } = deleteTarget
-    const api = masterDataApi[activeTab === 'piece_rates' ? 'pieceRates' : activeTab]
     setDeleting(true)
     try {
       if (mode === 'enable') {
@@ -526,14 +595,12 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const handleImportFile = async (file: File) => {
     setImporting(true)
     try {
-      let res: MasterDataImportResult
-      if (activeTab === 'employees') {
-        res = await masterDataApi.employees.import(file, true)
-      } else if (activeTab === 'piece_rates') {
-        res = await masterDataApi.pieceRates.import(file, true)
-      } else {
-        res = await masterDataApi.vocabularies.import(file, true)
+      const res = await api.import(file, true)
+      if (!res.preview_token) {
+        showToast('未收到预检令牌，请重新预检', 'error')
+        return
       }
+      setPreviewFilter('all')
       setPendingImportFile(file)
       setImportPreview(res)
     } catch (err) {
@@ -544,17 +611,13 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   }
 
   const handleConfirmImport = async () => {
-    if (!pendingImportFile) return
+    if (!pendingImportFile || !importPreview?.preview_token || !validCount) return
     setConfirmingImport(true)
     try {
-      let res: MasterDataImportResult
-      if (activeTab === 'employees') {
-        res = await masterDataApi.employees.import(pendingImportFile, false)
-      } else if (activeTab === 'piece_rates') {
-        res = await masterDataApi.pieceRates.import(pendingImportFile, false)
-      } else {
-        res = await masterDataApi.vocabularies.import(pendingImportFile, false)
-      }
+      const res = await api.import(pendingImportFile, false, {
+        preview_token: importPreview.preview_token,
+        skip_errors: errorRows.length > 0,
+      })
       showToast(
         `导入完成：新增 ${formatNumber(res.created)} 条，更新 ${formatNumber(res.updated)} 条，跳过 ${formatNumber(res.skipped)} 条`,
         res.errors.length > 0 ? 'warning' : 'success',
@@ -563,6 +626,13 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       setPendingImportFile(null)
       setRevision((value) => value + 1)
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setImportPreview(null)
+        setPendingImportFile(null)
+        setRevision(value => value + 1)
+        showToast('数据或文件已变化，请点击“批量导入”重新选择文件并预检', 'warning')
+        return
+      }
       showToast(err instanceof ApiError ? err.message : '批量导入失败', 'error')
     } finally {
       setConfirmingImport(false)
@@ -570,16 +640,14 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   }
 
   // ===== Export Handler =====
+  const countPending = loading || keywordInput.trim() !== keyword
+  const emptyLibrary = !countPending && !loadFailed && !hasFilters && total === 0
+  const exportDisabled = countPending || loadFailed || total === 0 || exportingFormat !== null
+  const exportCount = countPending || loadFailed ? '' : `（${formatNumber(total)} 条）`
   const handleExport = async (format: ExportFormat) => {
     setExportingFormat(format)
     try {
-      if (activeTab === 'employees') {
-        await masterDataApi.employees.export(format)
-      } else if (activeTab === 'piece_rates') {
-        await masterDataApi.pieceRates.export(format)
-      } else {
-        await masterDataApi.vocabularies.export(format)
-      }
+      await api.export(format, filters)
       showToast(`已导出 ${format.toUpperCase()} 文件`, 'success')
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : '导出失败', 'error')
@@ -593,7 +661,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
   const tabs: { key: TabKey; label: string }[] = [
     { key: 'employees', label: '员工花名册' },
     { key: 'piece_rates', label: '工价库' },
-    { key: 'vocabularies', label: '规格词表与别名' },
+    { key: 'vocabularies', label: '规格词库' },
   ]
 
   const searchPlaceholder =
@@ -604,8 +672,8 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
         : '搜原文词条 / 规范值'
 
   return (
-    <div className="mx-auto max-w-7xl px-6 py-6">
-      <h1 className="mb-5 text-lg font-semibold text-slate-900">主数据管理</h1>
+    <PageFrame variant="list">
+      <h1 className="wl-page-title mb-4">基础资料</h1>
 
       {/* Tabs */}
       <div className="mb-4 flex items-center gap-1 border-b border-slate-200">
@@ -615,8 +683,9 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
             <button
               key={tab.key}
               type="button"
+              aria-pressed={active}
               onClick={() => handleSwitchTab(tab.key)}
-              className={`relative flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+              className={`relative flex items-center gap-1.5 px-2 py-2.5 text-sm font-medium transition-colors sm:px-4 cursor-pointer ${
                 active ? 'text-blue-600' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -628,12 +697,13 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       </div>
 
       {/* Toolbar */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-3.5">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className="mb-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-2 [&_input]:h-9 [&_input]:bg-white [&_input]:text-sm [&_select]:h-9 [&_select]:text-sm">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
-              type="text"
+              type="search"
+              aria-label={searchPlaceholder}
               value={keywordInput}
               onChange={(e) => setKeywordInput(e.target.value)}
               placeholder={searchPlaceholder}
@@ -655,6 +725,21 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
             <option value="inactive">停用</option>
           </select>
 
+          {activeTab !== 'vocabularies' && (
+            <>
+              <datalist id="master-workshops">
+                {[...workshops].map(name => <option key={name} value={name} />)}
+              </datalist>
+              <input
+                list="master-workshops"
+                aria-label="车间筛选"
+                placeholder="全部车间"
+                value={workshopFilter}
+                onChange={e => { setWorkshopFilter(e.target.value); setPage(1) }}
+                className="h-8 w-36 rounded-md border border-slate-200 px-2.5 text-xs text-slate-700"
+              />
+            </>
+          )}
           {activeTab === 'piece_rates' && (
             <select
               value={rateProcessFilter}
@@ -704,10 +789,10 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
               </select>
             </>
           )}
+          {(hasFilters || keywordInput) && <Button variant="ghost" size="md" onClick={clearFilters}>重置筛选</Button>}
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <input
+        {hasFilters && <p className="break-all text-xs text-slate-600">已选：{selectedFilters.join(' · ')}</p>}
+        <input
             ref={fileInputRef}
             type="file"
             accept=".csv,.xlsx,.xls"
@@ -717,67 +802,81 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
               if (file) void handleImportFile(file)
               e.target.value = ''
             }}
-          />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => downloadCsvTemplate(activeTab)}
-          >
-            <Download className="h-3.5 w-3.5" />
-            下载模板
+        />
+        {!emptyLibrary && <div className="flex flex-wrap items-center gap-2">
+          <Button variant="ghost" size="md" onClick={() => downloadCsv(CSV_TEMPLATES[activeTab])}>
+            <Download className="size-4" />下载导入模板
           </Button>
           <Button
             variant="outline"
-            size="sm"
+            size="md"
             loading={exportingFormat === 'xlsx'}
-            disabled={exportingFormat !== null}
+            disabled={exportDisabled}
             onClick={() => void handleExport('xlsx')}
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
-            导出 Excel
+            导出 Excel{exportCount}
           </Button>
           <Button
             variant="outline"
-            size="sm"
+            size="md"
             loading={exportingFormat === 'csv'}
-            disabled={exportingFormat !== null}
+            disabled={exportDisabled}
             onClick={() => void handleExport('csv')}
           >
             <Download className="h-3.5 w-3.5" />
-            导出 CSV
+            导出 CSV{exportCount}
           </Button>
           <Button
             variant="outline"
-            size="sm"
+            size="md"
+            className="sm:ml-auto"
             loading={importing}
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload className="h-3.5 w-3.5" />
             批量导入
           </Button>
-          <Button variant="primary" size="sm" onClick={openCreateModal}>
+          <Button variant="primary" size="md" onClick={openCreateModal}>
             <Plus className="h-3.5 w-3.5" />
             新增
           </Button>
-        </div>
+        </div>}
+        {activeTab === 'piece_rates' && <p className="w-full text-xs text-slate-600">{RATE_PRIORITY}</p>}
       </div>
 
       {/* Table Container */}
-      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500">
-            <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-            <span>加载中…</span>
+      <div className="overflow-hidden rounded-[10px] border border-wl-border bg-white">
+        {countPending && total > 0 && <p role="status" className="bg-wl-soft px-4 py-2 text-wl-strong">更新中… 暂显示上次结果</p>}
+        {countPending && total === 0 ? (
+          <div role="status" className="animate-pulse divide-y divide-slate-100">
+            <span className="sr-only">正在加载基础资料…</span>
+            <div className="h-10 bg-slate-50" />
+            {[1, 2, 3, 4].map(i => <div key={i} className="grid h-12 grid-cols-4 items-center gap-8 px-4">
+              {[1, 2, 3, 4].map(j => <div key={j} className="h-3 rounded bg-slate-100" />)}
+            </div>)}
           </div>
+        ) : loadFailed ? (
+          <EmptyState tone="error" title="基础资料加载失败" action={<Button variant="outline" onClick={() => void loadData()}>重试</Button>} />
+        ) : emptyLibrary ? (
+          <EmptyState
+            title={`${tabs.find(tab => tab.key === activeTab)?.label}暂无记录`}
+            description="下载模板，替换示例行后上传。确认导入前可预览并检查错误行。"
+            action={<>
+              <Button size="md" variant="outline" onClick={() => downloadCsv(CSV_TEMPLATES[activeTab])}>
+                <Download className="size-4" />下载导入模板
+              </Button>
+              <Button size="md" loading={importing} onClick={() => fileInputRef.current?.click()}>
+                <Upload className="size-4" />批量导入（CSV / Excel）
+              </Button>
+            </>}
+            secondaryAction={<Button size="md" variant="ghost" onClick={openCreateModal}>单条新增</Button>}
+          />
+        ) : total === 0 ? (
+          <EmptyState title="筛选无结果" action={<Button variant="outline" onClick={clearFilters}>清空筛选</Button>} />
         ) : activeTab === 'employees' ? (
-          employees.length === 0 ? (
-            <EmptyState
-              title="还没有员工"
-              action={<Button onClick={openCreateModal}>新增员工</Button>}
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[700px] border-collapse text-left text-sm">
+            <div className="overflow-x-auto" aria-busy={countPending} inert={countPending}>
+              <table className="wl-table w-full min-w-[700px] border-collapse text-left">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <tr>
                     <SortableTh label="工号" sortKey="emp_code" {...sortProps} />
@@ -818,16 +917,9 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                 </tbody>
               </table>
             </div>
-          )
         ) : activeTab === 'piece_rates' ? (
-          pieceRates.length === 0 ? (
-            <EmptyState
-              title="还没有工价"
-              action={<Button onClick={openCreateModal}>新增工价</Button>}
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[960px] border-collapse text-left text-sm">
+            <div className="overflow-x-auto" aria-busy={countPending} inert={countPending}>
+              <table className="wl-table w-full min-w-[960px] border-collapse text-left">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <tr>
                     <SortableTh label="品名" sortKey="product_key" {...sortProps} />
@@ -855,7 +947,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                         <td className="px-4 py-3 text-slate-600">
                           {rate.workshop ? rate.workshop : <span className="text-slate-400">通用（不限）</span>}
                         </td>
-                        <td className="max-w-[200px] truncate px-4 py-3 text-xs text-slate-500" title={rate.remark || undefined}>
+                        <td className="max-w-sm wrap-anywhere px-4 py-3 text-slate-600">
                           {rate.remark || <span className="text-slate-300">{EMPTY}</span>}
                         </td>
                         <td className="px-4 py-3">
@@ -872,7 +964,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                               <Pencil className="h-3 w-3" />
                               编辑
                             </Button>
-                            {renderStatusActions(rate, `工价「${rate.product_key} / ${procMeta.label}」`)}
+                            {renderStatusActions(rate, `工价「${rate.product_key} / ${procMeta.label} / ${rate.workshop || '通用'}」`)}
                           </div>
                         </td>
                       </tr>
@@ -881,15 +973,9 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                 </tbody>
               </table>
             </div>
-          )
-        ) : vocabularies.length === 0 ? (
-          <EmptyState
-            title="还没有词条"
-            action={<Button onClick={openCreateModal}>新增词条</Button>}
-          />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[840px] border-collapse text-left text-sm">
+          <div className="overflow-x-auto" aria-busy={countPending} inert={countPending}>
+            <table className="wl-table w-full min-w-[840px] border-collapse text-left">
               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                 <tr>
                   <SortableTh label="词条类型" sortKey="vocab_type" {...sortProps} />
@@ -930,7 +1016,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                             <Pencil className="h-3 w-3" />
                             编辑
                           </Button>
-                          {renderStatusActions(v, `词条「${v.raw_pattern}」`)}
+                          {renderStatusActions(v, `${typeMeta.label}「${CATEGORY_LABELS[v.category]} / ${v.raw_pattern}」`)}
                         </div>
                       </td>
                     </tr>
@@ -941,7 +1027,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
           </div>
         )}
 
-        {!loading && total > 0 && (
+        {!countPending && total > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 text-xs text-slate-600">
             <span className="tabular-nums">共 {formatNumber(total)} 条</span>
             <div className="flex items-center gap-2">
@@ -974,6 +1060,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       {/* Employee Create/Edit Modal */}
       <Modal
         open={empModalOpen}
+        dismissible={!saving}
         onClose={() => !saving && setEmpModalOpen(false)}
         title={editingEmp ? '编辑员工' : '新增员工'}
         footer={
@@ -1015,9 +1102,11 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
             <label className="mb-1 block text-xs font-medium text-slate-700">车间</label>
             <input
               type="text"
+              list="master-workshops"
+              aria-label="车间"
               value={empWorkshop}
               onChange={(e) => setEmpWorkshop(e.target.value)}
-              placeholder="默认：毛条车间"
+              placeholder="可留空、选择已有车间或输入新车间"
               className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
             />
           </div>
@@ -1038,6 +1127,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       {/* PieceRate Create/Edit Modal */}
       <Modal
         open={rateModalOpen}
+        dismissible={!saving}
         onClose={() => !saving && setRateModalOpen(false)}
         title={editingRate ? '编辑工价' : '新增工价'}
         footer={
@@ -1095,11 +1185,14 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
             <label className="mb-1 block text-xs font-medium text-slate-700">适用车间（留空表示通用）</label>
             <input
               type="text"
+              list="master-workshops"
+              aria-label="适用车间"
               value={rateWorkshop}
               onChange={(e) => setRateWorkshop(e.target.value)}
-              placeholder="留空则适用于所有车间"
+              placeholder="可留空、选择已有车间或输入新车间"
               className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
             />
+            <p className="mt-1 text-xs text-slate-600">{RATE_PRIORITY}</p>
           </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-700">备注</label>
@@ -1128,6 +1221,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
       {/* Vocabulary Create/Edit Modal */}
       <Modal
         open={vocabModalOpen}
+        dismissible={!saving}
         onClose={() => !saving && setVocabModalOpen(false)}
         title={editingVocab ? '编辑词表词条' : '新增词表词条'}
         footer={
@@ -1193,6 +1287,16 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
               className="h-9 w-full rounded-md border border-slate-300 px-3 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
             />
           </div>
+          {trial && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input aria-label="试测原始品名" placeholder="试测原始品名" value={sample}
+                onChange={e => setSample(e.target.value)} className="h-8 min-w-0 flex-1 rounded-md border border-slate-300 px-2" />
+              <span role="status" className={`max-w-full break-all ${!trial.valid ? 'text-rose-700' : trial.matched ? 'text-emerald-700' : 'text-slate-600'}`}>
+                {!trial.valid ? `正则错误：${trial.error}${trial.legacyFallback ? '（仅旧规则字面回退命中，保存前需修正语法）' : ''}`
+                  : trial.matched ? `命中 → 归一化为「${trial.output}」` : '未命中（保持原文）'}
+              </span>
+            </div>
+          )}
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-700">优先级（越大越优先匹配）</label>
             <input
@@ -1219,6 +1323,7 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
 
       <Modal
         open={Boolean(deleteTarget)}
+        dismissible={!deleting}
         onClose={() => !deleting && setDeleteTarget(null)}
         title={`确认${action?.label ?? ''}`}
         footer={
@@ -1236,15 +1341,15 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
           </>
         }
       >
-        <strong className="font-mono tabular-nums font-semibold break-words text-slate-900">
-          {deleteTarget?.label}
-        </strong>
-        <p className="mt-2 text-sm leading-relaxed text-slate-600">{action?.message}</p>
+        <p className="break-words text-sm leading-relaxed text-slate-700">
+          {action?.label}<strong>{deleteTarget?.label}</strong>后，{action?.message}
+        </p>
       </Modal>
 
       {/* 2-Step Dry-Run Import Preview Modal */}
       <Modal
         open={Boolean(importPreview)}
+        dismissible={!confirmingImport}
         onClose={() => {
           if (!confirmingImport) {
             setImportPreview(null)
@@ -1268,9 +1373,12 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
             <Button
               variant="primary"
               loading={confirmingImport}
+              disabled={!validCount || !importPreview?.preview_token}
               onClick={() => void handleConfirmImport()}
             >
-              确认导入
+              {errorRows.length > 0
+                ? `跳过 ${errorRows.length} 条错误，仅导入 ${validCount} 条有效数据`
+                : '确认导入'}
             </Button>
           </>
         }
@@ -1328,20 +1436,40 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
               </div>
             )}
 
-            {importPreview.rows.length > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <select
+                aria-label="预检结果筛选"
+                value={previewFilter}
+                onChange={e => setPreviewFilter(e.target.value)}
+                className="h-8 rounded-md border border-slate-200 px-2 text-xs"
+              >
+                <option value="all">全部</option>
+                <option value="update">仅更新</option>
+                <option value="create">仅新增</option>
+                <option value="error">仅错误</option>
+              </select>
+              {errorRows.length > 0 && (
+                <Button size="sm" variant="outline" onClick={() => downloadImportErrors(errorRows)}>
+                  <Download className="h-3.5 w-3.5" />下载错误行 CSV
+                </Button>
+              )}
+            </div>
+            {previewRows.length === 0 ? (
+              <p className="text-center text-sm text-slate-500">没有符合条件的预检记录</p>
+            ) : (
               <div className="overflow-hidden rounded-lg border border-slate-200">
                 <div className="max-h-64 overflow-y-auto">
-                  <table className="w-full border-collapse text-left text-xs">
+                  <table className="wl-table w-full border-collapse text-left">
                     <thead className="sticky top-0 border-b border-slate-200 bg-slate-50 font-medium text-slate-500">
                       <tr>
                         <th className="w-16 px-3 py-2">行号</th>
                         <th className="w-20 px-3 py-2">动作</th>
                         <th className="px-3 py-2">标识</th>
-                        <th className="px-3 py-2">说明</th>
+                        <th className="px-3 py-2">说明 / 字段变更（原值 → 新值）</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {importPreview.rows.map((r, idx) => {
+                      {previewRows.map((r, idx) => {
                         const actionMeta = IMPORT_ACTION_LABELS[r.action] || {
                           label: r.action,
                           tone: 'amber' as const,
@@ -1353,7 +1481,17 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
                               <Badge tone={actionMeta.tone}>{actionMeta.label}</Badge>
                             </td>
                             <td className="px-3 py-2 font-mono tabular-nums font-medium text-slate-800">{r.key || <span className="text-slate-300">{EMPTY}</span>}</td>
-                            <td className="px-3 py-2 text-slate-600">{r.message || <span className="text-slate-300">{EMPTY}</span>}</td>
+                            <td className="space-y-1 px-3 py-2 break-words text-slate-600">
+                              {r.message}
+                              {(r.field_diffs?.length ? r.field_diffs : r.changes)?.map(diff => (
+                                <div key={diff.field} className="tabular-nums">
+                                  {diff.label || diff.field}：
+                                  <del className="bg-rose-50 text-rose-800">{String(diff.before ?? '') || '（空）'}</del>
+                                  {' → '}
+                                  <strong className="bg-emerald-50 text-emerald-800">{String(diff.after ?? '') || '（空）'}</strong>
+                                </div>
+                              ))}
+                            </td>
                           </tr>
                         )
                       })}
@@ -1365,6 +1503,6 @@ function MasterDataTab({ activeTab, sort, order, setSort }: {
           </div>
         )}
       </Modal>
-    </div>
+    </PageFrame>
   )
 }

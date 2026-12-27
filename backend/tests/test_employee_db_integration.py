@@ -136,7 +136,8 @@ def test_admin_import_employees_xls(api_env: TestClient):
 
     # Non-dry-run upsert should actually write/update the roster
     resp_apply = client.post(
-        "/api/admin/master-data/employees/import?dry_run=false",
+        "/api/admin/master-data/employees/import",
+        params={"dry_run": "false", "preview_token": body["preview_token"]},
         headers=admin_headers,
         files={
             "file": (
@@ -172,6 +173,7 @@ def test_finance_save_syncs_name_and_workshop_on_staff_code_change(api_env: Test
         f"/api/finance/submissions/{sub_id}",
         headers=finance_headers,
         json={
+            "version": sub_resp.json()["version"],
             "work_date": "2026-12-19",
             "records": [
                 {
@@ -198,6 +200,7 @@ def test_finance_save_syncs_name_and_workshop_on_staff_code_change(api_env: Test
         f"/api/finance/submissions/{sub_id}",
         headers=finance_headers,
         json={
+            "version": put1.json()["version"],
             "work_date": "2026-12-19",
             "records": [
                 {
@@ -225,6 +228,7 @@ def test_finance_save_syncs_name_and_workshop_on_staff_code_change(api_env: Test
         f"/api/finance/submissions/{sub_id}",
         headers=finance_headers,
         json={
+            "version": put2.json()["version"],
             "work_date": "2026-12-19",
             "records": [
                 {
@@ -252,6 +256,7 @@ def test_finance_save_syncs_name_and_workshop_on_staff_code_change(api_env: Test
         f"/api/finance/submissions/{sub_id}",
         headers=finance_headers,
         json={
+            "version": put3.json()["version"],
             "work_date": "2026-12-19",
             "records": [
                 {

@@ -15,9 +15,10 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, asc, cast, desc, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.auth import advance_user_guide_progress
 from app.core.database import get_db
 from app.core.deps import require_admin
 from app.core.security import hash_password
@@ -54,13 +55,36 @@ from app.schemas import (
     UserOut,
     UserUpdate,
 )
-from app.services.audit import log_audit
-from app.services.exporter import build_csv_response, build_xlsx_response
+from app.services.audit import log_audit, sanitize_audit_payload, sanitize_audit_summary
+from app.services.exporter import build_csv_response, build_xlsx_response, is_reexport
 from app.services.ocr_pipeline import run_image_ocr_pipeline
 from app.services.ocr_recovery import reset_image_for_reprocess
-from app.services.serializers import load_exported_at_map, serialize_submission_detail
+from app.services.reconcile.arithmetic_checks import compute_amount
+from app.services.reconcile.employee_matcher import (
+    is_valid_staff_code,
+    match_employee,
+    parse_emp_label,
+)
+from app.services.reconcile.price_arbiter import lookup_piece_rate
+from app.services.reconcile.sheet_parser import combine_and_normalize_spec
+from app.services.serializers import (
+    EXPORT_DUE,
+    REEXPORT_DUE,
+    compute_today_business_summary,
+    load_exported_at_map,
+    ocr_original_amounts,
+    serialize_submission_detail,
+    submission_export_stats_subquery,
+    with_export_stats,
+)
 from app.services.settings_service import EffectiveConfig, SettingsService
-from app.services.validation import compute_overall_triage_summary
+from app.services.validation import (
+    compute_overall_triage_summary,
+    evaluate_submission_with_db,
+    load_master_data_context,
+    parse_json_dict,
+    parse_json_list,
+)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -105,22 +129,39 @@ def _submission_detail_options():
 AdminDateField = Literal["work_date", "submitted_at"]
 
 
-def _build_admin_filter_stmt(
-    status_filter: str | None,
-    uploader_id: int | None,
-    date_from: date | None,
-    date_to: date | None,
-    keyword: str | None,
-    *,
+AdminSort = Literal["created_at", "submitted_at", "work_date", "reviewed_at", "updated_at"]
+AdminOrder = Literal["asc", "desc"]
+
+
+def _admin_query(
+    uploader_id: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    keyword: str | None = None,
+    q: str | None = None,
     date_field: AdminDateField = "work_date",
     triage: Literal["green", "yellow", "red"] | None = None,
     has_ocr_failed: bool | None = None,
+    has_failed_images: bool | None = None,
     low_confidence_only: bool | None = None,
-    low_conf_threshold: float = 0.75,
+    export_stale_only: bool = False,
+    export_scope: Literal["due", "stale"] | None = None,
+    sort: AdminSort = "submitted_at",
+    order: AdminOrder = "desc",
+    sort_by: AdminSort | None = None,
+    sort_dir: AdminOrder | None = None,
+    db: Session = Depends(get_db),
 ):
+    keyword = keyword or q
+    if has_ocr_failed is None:
+        has_ocr_failed = has_failed_images
     stmt = select(Submission).where(Submission.status != "draft")
-    if status_filter and status_filter != "all":
-        stmt = stmt.where(Submission.status == status_filter)
+    if export_stale_only and export_scope is not None:
+        raise HTTPException(422, "导出筛选 export_scope 与 export_stale_only 不能同时使用")
+    if export_stale_only:
+        stmt = stmt.where(Submission.export_stale.is_(True))
+    if export_scope is not None:
+        stmt = with_export_stats(stmt).where(EXPORT_DUE if export_scope == "due" else REEXPORT_DUE)
     if uploader_id is not None:
         stmt = stmt.where(Submission.uploader_id == uploader_id)
     if date_field == "submitted_at":
@@ -171,6 +212,7 @@ def _build_admin_filter_stmt(
         else:
             stmt = stmt.where(~Submission.id.in_(failed_match))
     if low_confidence_only is not None:
+        low_conf_threshold = SettingsService.get_effective(db).ocr_low_confidence_threshold
         low_conf_match = select(WorkRecord.submission_id).where(
             WorkRecord.confidence.is_not(None),
             WorkRecord.confidence < low_conf_threshold,
@@ -179,6 +221,12 @@ def _build_admin_filter_stmt(
             stmt = stmt.where(Submission.id.in_(low_conf_match))
         else:
             stmt = stmt.where(~Submission.id.in_(low_conf_match))
+    return _apply_admin_sort(stmt, sort_by or sort, sort_dir or order)
+
+
+def _with_status(stmt, status_filter: str | None):
+    if status_filter and status_filter != "all":
+        return stmt.where(Submission.status == status_filter)
     return stmt
 
 
@@ -218,20 +266,22 @@ def get_admin_stats(
     db: Session = Depends(get_db),
 ) -> AdminStats:
     counts = _submission_status_counts(db)
-    today_submitted = (
-        db.scalar(
-            select(func.count(Submission.id)).where(
-                Submission.status != "draft",
-                Submission.submitted_at.is_not(None),
-                Submission.submitted_at >= _local_day_start_utc(),
-            )
-        )
-        or 0
+    business_date = date.today()
+    totals = select(
+        func.count().filter(
+            Submission.status != "draft",
+            Submission.submitted_at >= _local_day_start_utc(business_date),
+            Submission.submitted_at < _local_day_start_utc(business_date + timedelta(days=1)),
+        ).label("today_submitted"),
+        func.count().filter(EXPORT_DUE).label("export_due_count"),
+        func.count().filter(REEXPORT_DUE).label("reexport_due_count"),
     )
 
     return AdminStats(
         pending_review=counts.get("pending_review", 0),
-        today_submitted=today_submitted,
+        business_date=business_date,
+        **db.execute(with_export_stats(totals)).mappings().one(),
+        **compute_today_business_summary(db, business_date),
         approved=counts.get("approved", 0),
         rejected=counts.get("rejected", 0),
         oldest_pending_hours=_oldest_pending_hours(db, utc_now()),
@@ -242,18 +292,7 @@ def get_admin_stats(
 @router.get("/submissions", response_model=AdminSubmissionListResponse)
 def list_admin_submissions(
     status_filter: str | None = Query(default=None, alias="status"),
-    uploader_id: int | None = Query(default=None),
-    date_from: date | None = Query(default=None),
-    date_to: date | None = Query(default=None),
-    date_field: AdminDateField = Query(default="work_date"),
-    keyword: str | None = Query(default=None),
-    sort: Literal[
-        "created_at", "submitted_at", "work_date", "reviewed_at", "updated_at"
-    ] = Query(default="submitted_at"),
-    order: Literal["asc", "desc"] = Query(default="desc"),
-    triage: Literal["green", "yellow", "red"] | None = Query(default=None),
-    has_ocr_failed: bool | None = Query(default=None),
-    low_confidence_only: bool | None = Query(default=None),
+    query=Depends(_admin_query),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     _admin: User = Depends(require_admin),
@@ -262,46 +301,19 @@ def list_admin_submissions(
     eff = SettingsService.get_effective(db)
     low_conf = eff.ocr_low_confidence_threshold
 
-    base_stmt = _build_admin_filter_stmt(
-        status_filter,
-        uploader_id,
-        date_from,
-        date_to,
-        keyword,
-        date_field=date_field,
-        triage=triage,
-        has_ocr_failed=has_ocr_failed,
-        low_confidence_only=low_confidence_only,
-        low_conf_threshold=low_conf,
-    )
-    total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
+    base_stmt = _with_status(query, status_filter)
     rows = db.scalars(
-        _apply_admin_sort(
-            base_stmt.options(
-                selectinload(Submission.uploader),
-                selectinload(Submission.reviewer),
-                selectinload(Submission.images),
-                selectinload(Submission.records),
-            ),
-            sort,
-            order,
+        base_stmt.options(
+            selectinload(Submission.uploader),
+            selectinload(Submission.reviewer),
+            selectinload(Submission.images),
+            selectinload(Submission.records),
         )
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
 
-    count_base_subq = _build_admin_filter_stmt(
-        None,
-        uploader_id,
-        date_from,
-        date_to,
-        keyword,
-        date_field=date_field,
-        triage=triage,
-        has_ocr_failed=has_ocr_failed,
-        low_confidence_only=low_confidence_only,
-        low_conf_threshold=low_conf,
-    ).subquery()
+    count_base_subq = query.order_by(None).subquery()
     count_rows = db.execute(
         select(count_base_subq.c.status, func.count(count_base_subq.c.id)).group_by(
             count_base_subq.c.status
@@ -330,6 +342,7 @@ def list_admin_submissions(
             submitted_at=sub.submitted_at,
             reviewed_at=sub.reviewed_at,
             exported_at=exported_at.get(sub.id),
+            export_stale=sub.export_stale,
             created_at=sub.created_at,
             updated_at=sub.updated_at,
             image_count=len(sub.images),
@@ -350,50 +363,65 @@ def list_admin_submissions(
     ]
     return AdminSubmissionListResponse(
         items=items,
-        total=total,
+        total=(
+            counts_map.get(status_filter, 0)
+            if status_filter and status_filter != "all"
+            else status_counts.all
+        ),
         page=page,
         page_size=page_size,
         status_counts=status_counts,
     )
 
 
+class PendingQueue(SubmissionNeighbors):
+    submission_id: int | None = None
+
+
+class ReviewResult(SubmissionDetail):
+    next_in_queue_id: int | None
+    remaining_in_queue: int
+    remaining_global_pending: int
+
+
+def _pending_queue(db: Session, query, submission_id: int | None) -> PendingQueue:
+    pending = select(Submission.id).where(Submission.status == "pending_review")
+    if submission_id is not None:
+        pending = pending.where(Submission.id != submission_id)
+    queue = query.with_only_columns(Submission.id).where(Submission.id.in_(pending))
+    first = db.execute(queue.add_columns(func.count().over()).limit(1)).first()
+    next_id, remaining = first or (None, 0)
+    return PendingQueue(
+        submission_id=next_id,
+        next_pending_id=next_id,
+        remaining_pending_count=remaining,
+        next_in_queue_id=next_id,
+        remaining_in_queue=remaining,
+        remaining_global_pending=db.scalar(select(func.count()).select_from(pending.subquery())),
+    )
+
+
+@router.get("/submissions/next-pending")
+def next_pending(
+    submission_id: int | None = None,
+    status_filter: str | None = Query(default=None, alias="status"),
+    query=Depends(_admin_query),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> PendingQueue:
+    return _pending_queue(db, _with_status(query, status_filter), submission_id)
+
+
 @router.get("/submissions/{submission_id}/neighbors", response_model=SubmissionNeighbors)
 def get_submission_neighbors(
     submission_id: int,
     status_filter: str | None = Query(default=None, alias="status"),
-    uploader_id: int | None = Query(default=None),
-    date_from: date | None = Query(default=None),
-    date_to: date | None = Query(default=None),
-    date_field: AdminDateField = Query(default="work_date"),
-    keyword: str | None = Query(default=None),
-    sort: Literal[
-        "created_at", "submitted_at", "work_date", "reviewed_at", "updated_at"
-    ] = Query(default="submitted_at"),
-    order: Literal["asc", "desc"] = Query(default="desc"),
-    triage: Literal["green", "yellow", "red"] | None = Query(default=None),
-    has_ocr_failed: bool | None = Query(default=None),
-    low_confidence_only: bool | None = Query(default=None),
+    query=Depends(_admin_query),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> SubmissionNeighbors:
-    eff = SettingsService.get_effective(db)
-    base_stmt = _build_admin_filter_stmt(
-        status_filter,
-        uploader_id,
-        date_from,
-        date_to,
-        keyword,
-        date_field=date_field,
-        triage=triage,
-        has_ocr_failed=has_ocr_failed,
-        low_confidence_only=low_confidence_only,
-        low_conf_threshold=eff.ocr_low_confidence_threshold,
-    )
-    ordered_ids = list(
-        db.scalars(
-            _apply_admin_sort(base_stmt, sort, order).with_only_columns(Submission.id)
-        ).all()
-    )
+    base_stmt = _with_status(query, status_filter)
+    ordered_ids = list(db.scalars(base_stmt.with_only_columns(Submission.id)))
     prev_id: int | None = None
     next_id: int | None = None
     try:
@@ -405,20 +433,10 @@ def get_submission_neighbors(
     except ValueError:
         pass
 
-    pending_ids = list(
-        db.scalars(
-            select(Submission.id)
-            .where(Submission.status == "pending_review")
-            .order_by(Submission.submitted_at.asc(), Submission.id.asc())
-        ).all()
-    )
-    other_pending = [pid for pid in pending_ids if pid != submission_id]
-    return SubmissionNeighbors(
-        prev_id=prev_id,
-        next_id=next_id,
-        next_pending_id=other_pending[0] if other_pending else None,
-        remaining_pending_count=len(other_pending),
-    )
+    result = _pending_queue(db, base_stmt, submission_id)
+    result.prev_id = prev_id
+    result.next_id = next_id
+    return result
 
 
 @router.get("/submissions/{submission_id}", response_model=SubmissionDetail)
@@ -430,28 +448,115 @@ def get_admin_submission_detail(
     sub = db.scalar(
         select(Submission)
         .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
+        .where(Submission.id == submission_id, Submission.status != "draft")
     )
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
     return serialize_submission_detail(db, sub)
 
 
-@router.post("/submissions/{submission_id}/review", response_model=SubmissionDetail)
+def _reserve_sqlite_writer(db: Session) -> None:
+    # SQLite ignores FOR UPDATE. Serialize exports with review changes.
+    if db.get_bind().dialect.name == "sqlite":
+        conn = db.connection()
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def _lock_submission(db: Session, submission_id: int) -> Submission:
+    _reserve_sqlite_writer(db)
+    sub = db.scalar(
+        select(Submission)
+        .where(Submission.id == submission_id)
+        .options(*_submission_detail_options())
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if sub is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
+    return sub
+
+
+def _lock_admin_submission(db: Session, submission_id: int) -> Submission:
+    sub = _lock_submission(db, submission_id)
+    if sub.status == "draft":
+        raise HTTPException(404, "提交单不存在")
+    return sub
+
+
+def _freeze_approval(db: Session, sub: Submission, acknowledged: set[str]) -> tuple[dict, list[str]]:
+    if any(img.ocr_status in ("pending", "processing", "failed") for img in sub.images):
+        raise HTTPException(400, "仍有图片正在识别或识别失败，暂不能审核通过")
+    config = SettingsService.get_effective(db)
+    validation, metadata = evaluate_submission_with_db(db, sub, config=config)
+    if validation["error_count"] != 0:
+        raise HTTPException(400, f"存在 {validation['error_count']} 条阻断错误，暂不能审核通过")
+
+    required_risks: set[str] = {
+        flag["code"]
+        for scope in ("record_issues", "sheet_issues")
+        for flags in validation[scope].values()
+        for flag in flags
+        if flag["severity"] == "warning" and not flag.get("resolved")
+    }
+    original = sum(ocr_original_amounts(sub).values(), Decimal("0.00"))
+    current = sum((compute_amount(rec.quantity, rec.unit_price) or 0 for rec in sub.records), Decimal("0.00"))
+    if current != original:
+        required_risks.add("MANUAL_AMOUNT_DELTA")
+    missing = required_risks - acknowledged
+    if missing:
+        raise HTTPException(
+            400, "存在未签收的审核风险项，请核对并确认风险签收后再通过：" + "、".join(sorted(missing))
+        )
+
+    master = load_master_data_context(db, exclude_submission_id=sub.id)
+    products = {}
+    for img in sub.images:
+        meta = metadata[img.id]
+        img.sheet_flags_json = json.dumps(meta["flags"], ensure_ascii=False)
+        img.triage_status = meta["triage_status"]
+        # Approved detail reads thresholds here; preserve the original OCR provider/config.
+        snapshot = parse_json_dict(img.config_snapshot_json) or {}
+        snapshot["validation.ocr_low_confidence_threshold"] = config.ocr_low_confidence_threshold
+        snapshot["validation.workload_high_warning_threshold"] = config.workload_high_warning_threshold
+        img.config_snapshot_json = json.dumps(snapshot, ensure_ascii=False)
+        product = (img.normalized_product or "").strip()
+        if not product:
+            _, product, _ = combine_and_normalize_spec(
+                img.product_name_raw, img.price_field_text_raw,
+                parse_json_list(img.extra_spec_json), master.alias_rules,
+            )
+        products[img.id] = product
+
+    rates = {}
+    for rec in sub.records:
+        flags = validation["record_issues"].get(str(rec.id), [])
+        rec.flags_json = json.dumps(flags, ensure_ascii=False)
+        product = products.get(rec.image_id, (rec.product_spec or "").strip())
+        process, workshop = rec.process_type, rec.workshop
+        code = (rec.staff_code or "").strip()
+        if not is_valid_staff_code(code):
+            code, process, _ = parse_emp_label(code or rec.emp_label_raw, rec.section)
+        if rec.image_id is not None and not workshop.strip():
+            _, workshop, _ = match_employee(code, master.employees_by_code)
+        rate = lookup_piece_rate(product, process, workshop, master.piece_rates)
+        rates[str(rec.id)] = rate.model_dump(mode="json") if rate else None
+    return {"validation": validation, "matched_rates": rates}, sorted(required_risks)
+
+
+@router.post("/submissions/{submission_id}/review", response_model=ReviewResult)
 def review_submission(
     submission_id: int,
     payload: ReviewRequest,
     request: Request,
+    status_filter: str | None = Query(default=None, alias="status"),
+    query=Depends(_admin_query),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> SubmissionDetail:
-    sub = db.scalar(
-        select(Submission)
-        .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
-    )
-    if sub is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
+) -> ReviewResult:
+    sub = _lock_admin_submission(db, submission_id)
+    if payload.action == "approve" and payload.version is None:
+        raise HTTPException(400, "审核通过必须提供当前单据版本号，请刷新后重试")
     if payload.version is not None and payload.version != sub.version:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="该提交单已被修改，请刷新后重试"
@@ -477,15 +582,9 @@ def review_submission(
                 detail=f"批注引用的记录 {ann.record_id} 不属于该提交单",
             )
 
+    snapshot = None
     if payload.action == "approve":
-        for img in sub.images:
-            if img.sheet_flags_json is None:
-                img.sheet_flags_json = "[]"
-            if not img.triage_status:
-                img.triage_status = "green"
-        for rec in sub.records:
-            if rec.flags_json is None:
-                rec.flags_json = "[]"
+        snapshot, risks = _freeze_approval(db, sub, set(payload.risk_acknowledgements or []))
 
     old_status = sub.status
     new_status = "approved" if payload.action == "approve" else "rejected"
@@ -512,6 +611,30 @@ def review_submission(
             ),
         )
     )
+    db.flush()
+    db.expire(sub, ["reviewer"])
+    detail = serialize_submission_detail(db, sub)
+    diff = {"from": old_status, "to": new_status, "comment": comment, "version": sub.version}
+    if snapshot is not None:
+        snapshot["images"] = [
+            {
+                "id": img.id,
+                "image_rev": img.image_rev,
+                "ocr_generation": img.ocr_generation,
+                "ocr_status": img.ocr_status,
+                "ocr_evidence": img.ocr_evidence,
+                "triage_status": img.triage_status,
+            }
+            for img in detail.images
+        ]
+        snapshot["records"] = [
+            rec.model_dump(include={
+                "id", "image_id", "ocr_snapshot", "ocr_evidence", "quantity", "unit_price", "amount"
+            })
+            for rec in detail.records
+        ]
+        diff["snapshot"] = snapshot
+        diff["risk_acknowledgements"] = risks
     log_audit(
         db,
         actor_id=admin.id,
@@ -519,19 +642,19 @@ def review_submission(
         resource_type="submission",
         resource_id=sub.id,
         summary=f"管理员{'通过' if payload.action == 'approve' else '退回'}提交单 {sub.submission_no}",
-        diff={"from": old_status, "to": new_status, "comment": comment},
+        diff=diff,
         request=request,
     )
-    db.commit()
-
-    sub = db.scalar(
-        select(Submission)
-        .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
-        .execution_options(populate_existing=True)
+    queue = _pending_queue(db, _with_status(query, status_filter), sub.id)
+    result = ReviewResult(
+        **detail.model_dump(),
+        next_in_queue_id=queue.next_in_queue_id,
+        remaining_in_queue=queue.remaining_in_queue,
+        remaining_global_pending=queue.remaining_global_pending,
     )
-    assert sub is not None
-    return serialize_submission_detail(db, sub)
+    advance_user_guide_progress(db, admin.id, "admin", "completed")
+    db.commit()
+    return result
 
 
 @router.post("/submissions/{submission_id}/reopen", response_model=SubmissionDetail)
@@ -542,13 +665,7 @@ def reopen_submission(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> SubmissionDetail:
-    sub = db.scalar(
-        select(Submission)
-        .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
-    )
-    if sub is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
+    sub = _lock_admin_submission(db, submission_id)
     if payload.version is not None and payload.version != sub.version:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="该提交单已被修改，请刷新后重试"
@@ -562,6 +679,9 @@ def reopen_submission(
     old_status = sub.status
     reason = payload.reason.strip()
     now = utc_now()
+    exports = submission_export_stats_subquery([sub.id])
+    if db.scalar(select(exports.c.last_formal_at)) is not None:
+        sub.export_stale = True
     sub.status = "pending_review"
     sub.reviewer_id = None
     sub.reviewed_at = None
@@ -613,13 +733,7 @@ def admin_reprocess_submission_image(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> SubmissionDetail:
-    sub = db.scalar(
-        select(Submission)
-        .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
-    )
-    if sub is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
+    sub = _lock_admin_submission(db, submission_id)
     if sub.status == "approved":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="已通过的提交单不可重新识别图片"
@@ -628,10 +742,16 @@ def admin_reprocess_submission_image(
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="图片不存在")
 
+    if db.scalar(select(WorkRecord.id).where(WorkRecord.image_id == target.id).limit(1)) is not None:
+        raise HTTPException(400, "该原图已存在财务明细记录，管理员不可覆盖重识，请退回由财务人员处理")
+    if target.ocr_status not in ("failed", "pending"):
+        raise HTTPException(400, "仅可重试识别失败或待识别的空图")
+
+    new_gen = (target.ocr_generation or 1) + 1
+    target.ocr_generation = new_gen
     reset_image_for_reprocess(target)
-    for rec in list(sub.records):
-        if rec.image_id == target.id:
-            db.delete(rec)
+    target.ocr_raw_json = None
+    sub.version += 1
     sub.updated_at = utc_now()
     log_audit(
         db,
@@ -644,7 +764,7 @@ def admin_reprocess_submission_image(
         request=request,
     )
     db.commit()
-    background_tasks.add_task(run_image_ocr_pipeline, target.id)
+    background_tasks.add_task(run_image_ocr_pipeline, target.id, expected_generation=new_gen)
 
     sub = db.scalar(
         select(Submission)
@@ -660,18 +780,13 @@ def admin_reprocess_submission_image(
 def export_single_submission(
     submission_id: int,
     request: Request,
+    confirm_mock: bool = Query(default=False),
     export_format: Literal["xlsx", "csv"] | None = Query(default=None, alias="format"),
     include_non_approved: bool = Query(default=False),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    sub = db.scalar(
-        select(Submission)
-        .options(*_submission_detail_options())
-        .where(Submission.id == submission_id)
-    )
-    if sub is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提交单不存在")
+    sub = _lock_admin_submission(db, submission_id)
     if sub.status != "approved" and not include_non_approved:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -684,7 +799,11 @@ def export_single_submission(
         fmt = "xlsx"
 
     build = build_csv_response if fmt == "csv" else build_xlsx_response
-    response = build([sub], f"{sub.submission_no}.{fmt}")
+    response = build(
+        [sub], is_mock_mode=eff.ocr_provider == "mock", confirm_mock=confirm_mock, reexport=is_reexport(db, [sub]),
+    )
+    if sub.status == "approved":
+        sub.export_stale = False
     log_audit(
         db,
         actor_id=admin.id,
@@ -692,7 +811,7 @@ def export_single_submission(
         resource_type="submission",
         resource_id=sub.id,
         summary=f"导出提交单 {sub.submission_no} ({fmt})",
-        diff={"format": fmt, "include_non_approved": include_non_approved},
+        diff={"format": fmt, "include_non_approved": include_non_approved, "submission_status": sub.status},
         request=request,
     )
     db.commit()
@@ -702,13 +821,11 @@ def export_single_submission(
 @router.get("/export")
 def export_filtered_submissions(
     request: Request,
+    confirm_mock: bool = Query(default=False),
     status_filter: str | None = Query(default=None, alias="status"),
-    uploader_id: int | None = Query(default=None),
-    date_from: date | None = Query(default=None),
-    date_to: date | None = Query(default=None),
-    date_field: AdminDateField = Query(default="work_date"),
-    keyword: str | None = Query(default=None),
+    query=Depends(_admin_query),
     has_ocr_failed: bool | None = Query(default=None),
+    low_confidence_only: bool | None = Query(default=None),
     export_format: Literal["xlsx", "csv"] | None = Query(default=None, alias="format"),
     include_non_approved: bool = Query(default=False),
     admin: User = Depends(require_admin),
@@ -729,27 +846,14 @@ def export_filtered_submissions(
     if fmt not in ("xlsx", "csv"):
         fmt = "xlsx"
 
-    base_stmt = _build_admin_filter_stmt(
-        effective_status,
-        uploader_id,
-        date_from,
-        date_to,
-        keyword,
-        date_field=date_field,
-        has_ocr_failed=has_ocr_failed,
-        low_conf_threshold=eff.ocr_low_confidence_threshold,
-    )
-    subs = db.scalars(
-        base_stmt.options(*_submission_detail_options()).order_by(
-            Submission.submitted_at.desc(), Submission.id.desc()
-        )
-    ).all()
+    _reserve_sqlite_writer(db)
+    base_stmt = _with_status(query, effective_status).with_for_update()
+    subs = list(db.scalars(base_stmt.options(*_submission_detail_options())))
 
-    today_str = datetime.now().strftime("%Y%m%d_%H%M")
-    if fmt == "csv":
-        response = build_csv_response(list(subs), f"worklog_export_{today_str}.csv")
-    else:
-        response = build_xlsx_response(list(subs), f"worklog_export_{today_str}.xlsx")
+    build = build_csv_response if fmt == "csv" else build_xlsx_response
+    response = build(
+        subs, is_mock_mode=eff.ocr_provider == "mock", confirm_mock=confirm_mock, reexport=is_reexport(db, subs),
+    )
 
     # Keep each submission's export time queryable, including a single audit for an empty batch.
     batch_summary = f"批量导出 {len(subs)} 条提交单 ({fmt})"
@@ -760,7 +864,11 @@ def export_filtered_submissions(
     }
     if has_ocr_failed is not None:
         batch_diff["has_ocr_failed"] = has_ocr_failed
+    if low_confidence_only is not None:
+        batch_diff["low_confidence_only"] = low_confidence_only
     for sub in subs or [None]:
+        if sub and sub.status == "approved":
+            sub.export_stale = False
         log_audit(
             db,
             actor_id=admin.id,
@@ -768,7 +876,7 @@ def export_filtered_submissions(
             resource_type="submission",
             resource_id=sub.id if sub else None,
             summary=f"{batch_summary} · {sub.submission_no}" if sub else batch_summary,
-            diff=batch_diff,
+            diff={**batch_diff, "submission_status": sub.status} if sub else batch_diff,
             request=request,
         )
     db.commit()
@@ -838,6 +946,8 @@ def update_user(
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    if user.id == admin.id and payload.password is not None:
+        raise HTTPException(400, "不可直接重置本人密码，请使用「修改我的密码」验证原密码后修改")
     if user.id == admin.id and payload.is_active is False:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能停用当前登录的管理员账号")
     if user.id == admin.id and payload.role is not None and payload.role != "admin":
@@ -891,7 +1001,7 @@ def update_user(
         resource_type="user",
         resource_id=user.id,
         summary=f"更新用户 {user.username}",
-        diff=changes,
+        diff={**changes, "changed_fields": list(changes)},
         request=request,
     )
     db.commit()
@@ -904,6 +1014,10 @@ def list_audit_logs(
     action: str | None = Query(default=None),
     actor_id: int | None = Query(default=None),
     resource_type: str | None = Query(default=None),
+    resource_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    keyword: str | None = Query(default=None),
+    order: AdminOrder = "desc",
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     tz_offset_minutes: int = Query(default=0, ge=-840, le=840),
@@ -919,6 +1033,8 @@ def list_audit_logs(
         stmt = stmt.where(AuditLog.actor_id == actor_id)
     if resource_type and resource_type.strip():
         stmt = stmt.where(AuditLog.resource_type == resource_type.strip())
+    if resource_id and resource_id.strip():
+        stmt = stmt.where(AuditLog.resource_id == resource_id.strip())
     offset = timedelta(minutes=tz_offset_minutes)
     if date_from is not None:
         start = datetime.combine(date_from, time.min, tzinfo=UTC) - offset
@@ -927,16 +1043,39 @@ def list_audit_logs(
         end = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=UTC) - offset
         stmt = stmt.where(AuditLog.created_at < end)
 
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(
-        stmt.options(selectinload(AuditLog.actor))
-        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
+    direction = asc if order == "asc" else desc
+    ordered = stmt.order_by(direction(AuditLog.created_at), direction(AuditLog.id))
+    skip = (page - 1) * page_size
+    term = ((keyword or "").strip() or (q or "").strip()).casefold()
+    if term:
+        submission_ids = select(cast(Submission.id, String)).where(
+            Submission.submission_no.icontains(term, autoescape=True)
+        )
+        candidates = ordered.outerjoin(AuditLog.actor).with_only_columns(
+            AuditLog.id, AuditLog.summary, AuditLog.action, AuditLog.resource_id, AuditLog.resource_type,
+            func.coalesce(func.nullif(AuditLog.actor_name_snapshot, ""), User.display_name),
+            (AuditLog.resource_type == "submission") & AuditLog.resource_id.in_(submission_ids),
+        )
+        # Legacy summaries must be sanitized before counting or paging matches.
+        total = 0
+        page_ids = []
+        for row_id, summary, action_name, rid, kind, actor, submission_match in db.execute(
+            candidates.execution_options(yield_per=500)
+        ):
+            fields = (action_name, rid, kind, actor, sanitize_audit_summary(summary))
+            if submission_match or any(term in field.casefold() for field in fields if field):
+                if skip <= total < skip + page_size:
+                    page_ids.append(row_id)
+                total += 1
+        ordered = ordered.where(AuditLog.id.in_(page_ids))
+    else:
+        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        ordered = ordered.offset(skip).limit(page_size)
+    rows = db.scalars(ordered.options(selectinload(AuditLog.actor))).all()
 
     items: list[AuditLogOut] = []
     for row in rows:
+        actor_name = row.actor_name_snapshot or (row.actor.display_name if row.actor else None)
         parsed_diff = None
         if row.diff_json:
             try:
@@ -947,13 +1086,14 @@ def list_audit_logs(
             AuditLogOut(
                 id=row.id,
                 actor_id=row.actor_id,
-                actor_name=row.actor.display_name if row.actor else None,
+                actor_name=actor_name,
+                actor_name_snapshot=actor_name,
                 actor_username=row.actor.username if row.actor else None,
                 action=row.action,
                 resource_type=row.resource_type,
                 resource_id=row.resource_id,
-                summary=row.summary,
-                diff=parsed_diff,
+                summary=sanitize_audit_summary(row.summary),
+                diff=sanitize_audit_payload(parsed_diff),
                 ip_address=row.ip_address,
                 created_at=row.created_at,
             )

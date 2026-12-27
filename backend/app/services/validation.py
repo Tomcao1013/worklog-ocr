@@ -376,10 +376,43 @@ def _resolve_effective_config(
     return SettingsService.get_effective(db)
 
 
+def resolve_duplicate_references(
+    db: Session, sheet_issues: dict[str, list[dict[str, Any]]], finance_id: int | None,
+) -> None:
+    # 新旧快照分别存对象和单号；图片与校验摘要共享同一份旗标。
+    duplicates = []
+    numbers = set()
+    for flags in sheet_issues.values():
+        for flag in flags:
+            if flag.get("code") != "DUPLICATE_SHEET_NO":
+                continue
+            meta = flag.get("meta") or {}
+            refs = [ref.get("submission_no") if isinstance(ref, dict) else ref
+                    for ref in meta.get("existing_submissions", [])]
+            duplicates.append((flag, refs))
+            numbers.update(no for no in refs if isinstance(no, str))
+    if not duplicates:
+        return
+    stmt = select(Submission).where(Submission.submission_no.in_(numbers))
+    if finance_id is not None:
+        stmt = stmt.where(Submission.uploader_id == finance_id)
+    visible = {sub.submission_no: {
+        "id": sub.id, "submission_no": sub.submission_no, "work_date": str(sub.work_date),
+        "status": sub.status, "uploader_id": sub.uploader_id, "can_view": True,
+    } for sub in db.scalars(stmt)}
+    for flag, refs in duplicates:
+        meta = flag.get("meta") or {}
+        flag["message"] = f"单号 {meta.get('sheet_no', '')} 已存在于其他提交批次"
+        flag["meta"] = {**meta, "existing_submissions": [
+            visible.get(no, {"can_view": False}) for no in refs if isinstance(no, str)
+        ]}
+
+
 def evaluate_submission_with_db(
     db: Session,
     submission: Submission,
     config: EffectiveConfig | Settings | None = None,
+    *, finance_id: int | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """Run L3 deterministic validation for an entire submission batch.
 
@@ -539,6 +572,7 @@ def evaluate_submission_with_db(
                 if f.code not in resolved_rec_codes:
                     unresolved_warning_count += 1
 
+    resolve_duplicate_references(db, sheet_issues, finance_id)
     validation = {
         "can_submit": error_count == 0,
         "error_count": error_count,
@@ -560,7 +594,7 @@ def validate_submission_with_db(
     submission: Submission,
     config: EffectiveConfig | Settings | None = None,
 ) -> dict[str, Any]:
-    validation, _ = evaluate_submission_with_db(db, submission, config=config)
+    validation, _ = evaluate_submission_with_db(db, submission, config=config, finance_id=submission.uploader_id)
     return validation
 
 

@@ -1,9 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from test_system_lifecycle import login
+from test_system_lifecycle import server as server  # noqa: PLC0414
 
+from app.api.auth import advance_user_guide_progress
 from app.core import config as config_module
 from app.core import database as db_module
 from app.core import seed as seed_module
@@ -11,7 +16,7 @@ from app.core.config import DEFAULT_SECRET_KEY, Settings
 from app.core.security import hash_password
 from app.core.seed import seed_default_master_data, seed_default_users
 from app.main import app
-from app.models import AuditLog, User
+from app.models import AppSetting, AuditLog, User, UserGuideProgress
 from app.services.settings_service import SettingsService
 
 
@@ -70,6 +75,23 @@ def _login(client: TestClient, username: str, password: str) -> dict:
 
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.parametrize("provider, is_mock", [("mock", True), ("vision_api", False)])
+def test_login_and_me_return_effective_ocr_mode(auth_env, provider, is_mock):
+    client, SessionLocal = auth_env
+    with SessionLocal() as db:
+        admin_id = db.scalar(select(User.id).where(User.username == "admin"))
+        SettingsService.update_many(
+            db, [{"key": "ocr.provider", "value": provider}], actor_id=admin_id
+        )
+
+    login_data = _login(client, "finance1", "finance123")
+    me = client.get("/api/auth/me", headers=_auth(login_data["access_token"]))
+    assert me.status_code == 200, me.text
+    for user in (login_data["user"], me.json()):
+        assert user["ocr_provider"] == provider
+        assert user["is_mock_mode"] is is_mock
 
 
 def test_login_updates_last_login_at_and_writes_audit_log(auth_env):
@@ -201,6 +223,59 @@ def test_admin_reset_password_deactivation_and_role_change_invalidate_jwt(auth_e
     assert client.get("/api/auth/me", headers=_auth(token_v2)).status_code == 401
     with SessionLocal() as db:
         assert db.get(User, f1_id).token_version == 3
+
+
+def test_guide_events_are_private_idempotent_and_role_scoped(server):
+    client, _ = server
+    url = "/api/auth/guide"
+    assert client.get(url).status_code == 401
+    assert client.post(url, json={"event": "start"}).status_code == 401
+    admin = login(client, "admin")
+    finance = login(client, "finance1")
+    other = login(client, "finance2")
+    initial = {"step": "new", "skipped": False}
+    assert client.get(url, headers=finance).json() == initial
+    with db_module.SessionLocal() as db:
+        assert db.scalar(select(UserGuideProgress)) is None
+        assert db.get(AppSetting, "migration.user_guide_progress_v1") is not None
+    uid = client.get("/api/auth/me", headers=finance).json()["id"]
+    for extra in ({"user_id": uid}, {"role": "admin"}, {"step": "completed"}, {"event": "completed"}):
+        assert client.post(url, headers=other, json={"event": "skip", **extra}).status_code == 422
+    for event, step in [("skip", "new"), ("start", "started")]:
+        for _ in range(2):
+            assert client.post(url, headers=finance, json={"event": event}).json() == {
+                "step": step, "skipped": True,
+            }
+    assert client.get(url, headers=other, params={"user_id": uid}).json() == initial
+    for role, expected in [("admin", initial), ("finance", {"step": "started", "skipped": True})]:
+        assert client.patch(f"/api/admin/users/{uid}", headers=admin, json={"role": role}).is_success
+        assert client.get(url, headers=finance).status_code == 401
+        finance = login(client, "finance1")
+        assert client.get(url, headers=finance).json() == expected
+        if role == "admin":
+            assert client.post(url, headers=finance, json={"event": "start"}).json() == {
+                "step": "started", "skipped": False,
+            }
+
+
+def test_concurrent_guide_writes_keep_highest_step_and_skip(server):
+    client, _ = server
+    headers = login(client, "finance1")
+    uid = client.get("/api/auth/me", headers=headers).json()["id"]
+    url = "/api/auth/guide"
+    barrier = Barrier(4, timeout=10)
+
+    def write(event):
+        barrier.wait()
+        if event in ("start", "skip"):
+            assert client.post(url, headers=headers, json={"event": event}).is_success
+        else:
+            with db_module.SessionLocal.begin() as db:
+                advance_user_guide_progress(db, uid, "finance", event)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(write, ["start", "skip", "uploaded", "completed"]))
+    assert client.get(url, headers=headers).json() == {"step": "completed", "skipped": True}
 
 
 def test_validate_secret_key_rules():

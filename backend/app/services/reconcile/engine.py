@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
-from app.services.ocr.schema import RawSheetExtraction
+from app.services.ocr.schema import RawSheetExtraction, RedInkCandidate
 from app.services.reconcile.arithmetic_checks import (
     check_sheet_arithmetic,
     compute_amount,
@@ -18,11 +18,13 @@ from app.services.reconcile.employee_matcher import (
     resolve_product_spec,
 )
 from app.services.reconcile.price_arbiter import (
+    _infer_candidate_process_type,
     arbitrate_bottom_process_prices,
     arbitrate_main_price,
     check_price_against_master,
     clean_price_decimal,
     filter_price_candidates,
+    normalize_label_ref,
     to_price_decimal,
 )
 from app.services.reconcile.sheet_parser import (
@@ -54,14 +56,15 @@ def _check_duplicate_sheet_no(
     if isinstance(existing_sheet_nos, dict):
         sub_nos = existing_sheet_nos.get(sheet_no)
         if sub_nos:
-            refs = "、".join(sub_nos)
             return [
                 FlagItem(
                     code="DUPLICATE_SHEET_NO",
                     severity="warning",
                     field="sheet_no",
-                    message=f"单号 {sheet_no} 已存在于其他提交批次（{refs}）",
-                    meta={"sheet_no": sheet_no, "existing_submissions": list(sub_nos)},
+                    message=f"单号 {sheet_no} 已存在于其他提交批次",
+                    meta={"sheet_no": sheet_no, "existing_submissions": [
+                        {"submission_no": no, "can_view": False} for no in sub_nos
+                    ]},
                 )
             ]
     elif sheet_no in existing_sheet_nos:
@@ -71,7 +74,7 @@ def _check_duplicate_sheet_no(
                 severity="warning",
                 field="sheet_no",
                 message=f"单号 {sheet_no} 已存在于其他提交批次",
-                meta={"sheet_no": sheet_no},
+                meta={"sheet_no": sheet_no, "existing_submissions": []},
             )
         ]
     return []
@@ -157,6 +160,51 @@ def _check_workload_high(
     return []
 
 
+# Evidence belongs to initial OCR only, not the shared revalidation models.
+class OCRRecord(ReconciledRecord):
+    ocr_evidence: dict[str, Any]
+
+
+class OCRSheet(ReconciledSheet):
+    records: list[OCRRecord]
+    ocr_evidence: dict[str, Any]
+
+
+def _price_evidence(
+    price: Decimal | None, flags: list[FlagItem], candidates: list[RedInkCandidate],
+    valid_ids: set[int], *, bottom_row: tuple[str, ProcessType] | None = None,
+) -> dict[str, Any]:
+    source = "red_ink" if price is not None else "missing"
+    arbitration: dict[str, Any] = {}
+    if price is not None:
+        arbitration["selected"] = str(price)
+    for flag in flags:
+        if flag.code == "PRICE_INFERRED_BY_PROCESS":
+            source = "process_inferred" if bottom_row else "master_rate"
+        elif flag.code == "MULTIPLE_MAIN_PRICES" and flag.meta:
+            arbitration.update(flag.meta)
+    observations = []
+    for cand in candidates:
+        reason = None
+        if cand.zone == "spec_or_other":
+            reason = "规格区数字已排除"
+        elif id(cand) not in valid_ids:
+            reason = "价格超出合理范围或非单价数字"
+        elif bottom_row is None:
+            if cand.zone not in ("header_or_title", "in_grid"):
+                reason = "非当前工序"
+        else:
+            label, process = bottom_row
+            linked = normalize_label_ref(label) in {normalize_label_ref(r) for r in cand.linked_row_refs}
+            inferred = source == "process_inferred" and _infer_candidate_process_type(cand) == process
+            if cand.zone != "bottom_process" or not (linked or inferred):
+                reason = "非当前工序"
+        observations.append({**cand.model_dump(exclude_none=True), "applicable": reason is None,
+                             "exclude_reason": reason})
+    arbitration["applicable_candidates"] = [c for c in observations if c["applicable"]]
+    return {"price_source": source, "price_arbitration": arbitration, "red_ink_candidates": observations}
+
+
 def reconcile_extracted_sheet(
     extracted: RawSheetExtraction,
     master: MasterDataContext,
@@ -169,7 +217,8 @@ def reconcile_extracted_sheet(
     price_tolerance: float = 0.01,
     qty_tolerance: float = 0.01,
     auto_verify_green: bool = True,
-) -> ReconciledSheet:
+    auto_rotated_cw: int = 0,
+) -> OCRSheet:
     """Reconcile a raw L2 extraction payload into a validated L3 ReconciledSheet."""
     sheet_flags: list[FlagItem] = []
 
@@ -219,12 +268,16 @@ def reconcile_extracted_sheet(
         master.piece_rates,
     )
     sheet_flags.extend(main_price_flags)
+    valid_ids = {id(c) for c, _ in valid_candidates}
+    main_evidence = _price_evidence(main_unit_price, main_price_flags, extracted.red_ink_candidates, valid_ids)
 
     # Pass 1: parse employee labels and match roster
     parsed_rows: list[tuple[str, ProcessType, str, str, list[FlagItem]]] = []
     bottom_rows: list[tuple[int, str, ProcessType]] = []
     for idx, row in enumerate(extracted.rows):
-        staff_code, process_type, emp_flags = parse_emp_label(row.emp_label_raw, row.section)
+        staff_code, process_type, emp_flags = parse_emp_label(
+            row.emp_label_raw, row.section, master.employees_by_code
+        )
         staff_name, workshop, roster_flags = match_employee(staff_code, master.employees_by_code)
         parsed_rows.append((staff_code, process_type, staff_name, workshop, emp_flags + roster_flags))
         if row.section == "bottom_process":
@@ -243,7 +296,7 @@ def reconcile_extracted_sheet(
     seen_keys: set[tuple[str, str, str, Decimal]] = set()
 
     # Pass 2: assemble reconciled records
-    records: list[ReconciledRecord] = []
+    records: list[OCRRecord] = []
     for idx, row in enumerate(extracted.rows):
         staff_code, process_type, staff_name, workshop, row_flags = parsed_rows[idx]
         flags: list[FlagItem] = list(row_flags)
@@ -313,13 +366,14 @@ def reconcile_extracted_sheet(
                 )
             )
 
-        conf_candidates: list[float] = []
-        if row.row_total and row.row_total.confidence is not None:
-            conf_candidates.append(row.row_total.confidence)
-        for c in row.daily_cells:
-            if not c.is_red_ink and c.confidence is not None:
-                conf_candidates.append(c.confidence)
-        row_conf = min(conf_candidates) if conf_candidates else extracted.document_confidence
+        min_day = min(
+            ((c.confidence, c.col_index) for c in row.daily_cells
+             if not c.is_red_ink and c.confidence is not None),
+            default=(None, None),
+        )
+        total_conf = row.row_total.confidence if row.row_total else None
+        row_conf = min((v for v in (total_conf, min_day[0]) if v is not None),
+                       default=extracted.document_confidence)
         if row_conf is not None and row_conf < low_conf_threshold:
             flags.append(
                 FlagItem(
@@ -346,8 +400,28 @@ def reconcile_extracted_sheet(
         amount = compute_amount(quantity, unit_price)
         product_spec = resolve_product_spec(process_type, normalized_product, spec_combined_raw)
 
+        cell_bboxes = {
+            str(cell.col_index): cell.bbox_norm for cell in row.daily_cells if cell.bbox_norm is not None
+        }
         records.append(
-            ReconciledRecord(
+            OCRRecord(
+                bbox_norm=row.bbox_norm,
+                cell_bboxes=cell_bboxes,
+                ocr_evidence={
+                    **({"bbox_norm": row.bbox_norm} if row.bbox_norm else {}),
+                    **({"cell_bboxes": cell_bboxes} if cell_bboxes else {}),
+                    **(_price_evidence(
+                        unit_price, bottom_row_flags.get(idx, []), extracted.red_ink_candidates,
+                        valid_ids, bottom_row=(row.emp_label_raw, process_type),
+                    ) if row.section == "bottom_process" else main_evidence),
+                    "quantity_source": quantity_source,
+                    "confidence_breakdown": {
+                        "min_day_index": min_day[1], "min_day_confidence": min_day[0],
+                        "row_total": total_conf, "overall": row_conf,
+                    },
+                    "section": row.section, "block_index": row.block_index,
+                    "raw_label": row.emp_label_raw,
+                },
                 row_index=idx,
                 section=row.section,
                 block_index=row.block_index,
@@ -409,7 +483,13 @@ def reconcile_extracted_sheet(
 
     triage_status, _, _, _, _ = _compute_triage_status(sheet_flags, [r.flags for r in records])
 
-    return ReconciledSheet(
+    return OCRSheet(
+        ocr_evidence={
+            **main_evidence,
+            "document_confidence": extracted.document_confidence,
+            "bottom_total_altered": bool(extracted.header.upper_grand_total and extracted.header.upper_grand_total.is_altered),
+            "auto_rotated_cw": auto_rotated_cw,
+        },
         sheet_no=sheet_no,
         form_title=extracted.form_title,
         product_name_raw=extracted.header.product_name_raw,
@@ -512,13 +592,17 @@ def revalidate_sheet_state(
             if is_valid_staff_code(raw_code):
                 staff_code = raw_code
             else:
-                parsed_code, parsed_proc, emp_flags = parse_emp_label(raw_code, rec.section)
+                parsed_code, parsed_proc, emp_flags = parse_emp_label(
+                    raw_code, rec.section, master.employees_by_code
+                )
                 staff_code = parsed_code
                 if not emp_flags:
                     process_type = parsed_proc
                 flags.extend(emp_flags)
         elif raw_label:
-            staff_code, parsed_proc, emp_flags = parse_emp_label(raw_label, rec.section)
+            staff_code, parsed_proc, emp_flags = parse_emp_label(
+                raw_label, rec.section, master.employees_by_code
+            )
             if not emp_flags:
                 process_type = parsed_proc
             flags.extend(emp_flags)

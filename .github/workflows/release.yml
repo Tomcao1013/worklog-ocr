@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '版本号（如 v1.2.3）。留空使用所选标签，分支则生成 v0.0.0-manual.<run_id>'
+        description: '版本号（如 v1.2.3）。留空使用所选标签，分支则使用根目录 VERSION'
         required: false
         type: string
 
@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: '3.12'
-      TAG: ${{ inputs.tag || github.ref_type == 'tag' && github.ref_name || format('v0.0.0-manual.{0}', github.run_id) }}
+      TAG: ${{ inputs.tag || github.ref_type == 'tag' && github.ref_name || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +27,17 @@ jobs:
 
       - name: Validate release tag
         run: |
+          VERSION=$(cat VERSION)
+          TAG=${TAG:-$VERSION}
           if ! [[ "$TAG" =~ ^v[A-Za-z0-9._+-]+$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
             echo "::error::Invalid release tag"
             exit 1
           fi
+          if [[ "$TAG" != "$VERSION" || ( "$GITHUB_REF_TYPE" == tag && "$TAG" != "$GITHUB_REF_NAME" ) ]]; then
+            echo "::error::Release tag must match the selected tag and root VERSION"
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
           if git show-ref --verify --quiet "refs/tags/$TAG" && [[ $(git rev-parse "refs/tags/$TAG^{commit}") != $(git rev-parse HEAD) ]]; then
             echo "::error::Tag already points to a different commit. Select the matching ref."
             exit 1
@@ -89,7 +96,8 @@ jobs:
             deploy/manage.py 'deploy/win/*.bat' .env.example \
             ':(exclude)backend/app/data/employee-db.*' | tar -x -C release_stage
           cp -R frontend/dist release_stage/frontend_dist
-          printf '%s\n' "$TAG" > release_stage/VERSION
+          cp VERSION release_stage/VERSION
+          cp deploy/快速上手卡片.md release_stage/快速上手卡片.md
 
           # zipfile marks non-ASCII batch script names as UTF-8 for Windows Explorer.
           python3 - <<'PY'
@@ -99,10 +107,10 @@ jobs:
 
           root = Path("release_stage")
           forbidden = {".env", ".venv", "node_modules", "storage", "tests", "docs", "plan", "__pycache__"}
-          required = {"VERSION", ".env.example", "backend/app/main.py", "backend/pyproject.toml",
+          required = {"VERSION", "快速上手卡片.md", ".env.example", "backend/app/main.py", "backend/pyproject.toml",
                       "backend/uv.lock", "deploy/manage.py", "frontend_dist/index.html"}
           required.update(f"deploy/win/{name}.bat" for name in
-                          ("初始化安装", "启动服务", "关闭服务", "更新版本", "回滚版本"))
+                          ("初始化安装", "启动服务", "关闭服务", "更新版本", "回滚版本", "备份全部数据"))
           with ZipFile(f"worklog-ocr-{os.environ['TAG']}.zip", "x", ZIP_DEFLATED) as archive:
               for path in sorted(root.rglob("*")):
                   relative = path.relative_to(root)

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type {
   ReviewAnnotation,
   ReviewEventOut,
@@ -13,6 +14,7 @@ export interface ReviewTimelineProps {
   images?: SubmissionImage[]
   records?: WorkRecord[]
   onFocusAnnotation?: (ann: ReviewAnnotation) => void
+  onClose?: () => void
 }
 
 const ACTION_META: Record<
@@ -20,12 +22,12 @@ const ACTION_META: Record<
   { label: string; tone: BadgeTone; dotClass: string }
 > = {
   submit: {
-    label: '提交复核',
+    label: '提交审核',
     tone: 'blue',
     dotClass: 'bg-blue-500 ring-blue-100',
   },
   approve: {
-    label: '复核通过',
+    label: '审核通过',
     tone: 'emerald',
     dotClass: 'bg-emerald-500 ring-emerald-100',
   },
@@ -90,22 +92,24 @@ export function formatAnnotationPrefix(
   return parts.join(' · ')
 }
 
-export function ReviewTimeline({ events, images, records, onFocusAnnotation }: ReviewTimelineProps) {
-  if (events.length === 0) {
-    return (
-      <p className="py-2 text-xs text-slate-400">暂无审核记录</p>
-    )
-  }
+export function ReviewTimeline({ events, images, records, onFocusAnnotation, onClose }: ReviewTimelineProps) {
+  const [hidden, setHidden] = useState(false)
+  if (hidden) return <button type="button" className="text-xs" onClick={() => setHidden(false)}>展开审核记录</button>
 
   const ordered = [...events].sort((a, b) => {
     const ta = new Date(a.created_at).getTime()
     const tb = new Date(b.created_at).getTime()
-    if (ta !== tb) return ta - tb
-    return a.id - b.id
+    return tb - ta || b.id - a.id
   })
 
   return (
-    <ol className="relative space-y-3 border-l border-slate-200 pl-4">
+    <aside aria-label="审核流转记录" className="fixed right-0 top-[var(--app-header-height,56px)] bottom-0 z-40 w-[360px] max-w-full overflow-y-auto border-l border-slate-200 bg-white px-4 pb-4 shadow-lg">
+      <div className="sticky top-0 z-10 flex items-center justify-between bg-white py-3 text-sm font-semibold text-slate-800">
+        审核流转记录
+        <button type="button" className="rounded px-2 py-1 text-xs text-slate-600 hover:bg-slate-100" onClick={onClose ?? (() => setHidden(true))}>收起</button>
+      </div>
+      {!events.length && <p className="text-xs text-slate-500">暂无审核记录</p>}
+      <ol className="relative ml-1 space-y-3 border-l border-slate-200 pl-4 wrap-anywhere">
       {ordered.map((ev) => {
         const actionMeta = ACTION_META[ev.action]
         const fromMeta = getStatusMeta(ev.from_status)
@@ -155,7 +159,10 @@ export function ReviewTimeline({ events, images, records, onFocusAnnotation }: R
                         <button
                           key={`${ev.id}-${idx}`}
                           type="button"
-                          onClick={() => onFocusAnnotation(ann)}
+                          onClick={() => {
+                            onFocusAnnotation(ann)
+                            onClose?.()
+                          }}
                           title={label}
                           className="inline-flex max-w-full items-center gap-1 rounded-md border border-rose-200 bg-rose-50/70 px-2 py-0.5 text-left text-[11px] text-rose-800 transition-colors hover:border-rose-300 hover:bg-rose-100 cursor-pointer"
                         >
@@ -185,6 +192,7 @@ export function ReviewTimeline({ events, images, records, onFocusAnnotation }: R
           </li>
         )
       })}
-    </ol>
+      </ol>
+    </aside>
   )
 }

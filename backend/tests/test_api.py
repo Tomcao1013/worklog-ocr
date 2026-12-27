@@ -147,11 +147,20 @@ def test_auth_and_role_isolation(client: TestClient):
     assert client.get(f"/api/files/images/{image_id}", headers=_auth(f2_token)).status_code == 403
     assert client.get(f"/api/files/images/{image_id}").status_code == 401
 
-    # Owner and admin can fetch both proc and orig variants
+    # Owner can fetch proc variant; admin cannot view a finance draft image (SEC-001)
     proc_resp = client.get(f"/api/files/images/{image_id}?variant=proc", headers=_auth(f1_token))
     assert proc_resp.status_code == 200
     assert proc_resp.headers["content-type"].startswith("image/jpeg")
+    assert client.get(f"/api/files/images/{image_id}?variant=orig", headers=_auth(admin_token)).status_code == 403
 
+    # Once submitted, admin can fetch orig variant
+    detail = client.get(f"/api/finance/submissions/{sub['id']}", headers=_auth(f1_token)).json()
+    submitted = client.post(
+        f"/api/finance/submissions/{sub['id']}/submit",
+        json={"version": detail["version"]},
+        headers=_auth(f1_token),
+    )
+    assert submitted.status_code == 200, submitted.text
     orig_resp = client.get(f"/api/files/images/{image_id}?variant=orig", headers=_auth(admin_token))
     assert orig_resp.status_code == 200
     assert orig_resp.content == img_bytes
@@ -170,7 +179,8 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
     sub_id = sub["id"]
     assert sub["submission_no"].startswith("SUB-")
 
-    bad_submit = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
+    submit_url = f"/api/finance/submissions/{sub_id}/submit"
+    bad_submit = client.post(submit_url, json={"version": sub["version"]}, headers=_auth(f1_token))
     assert bad_submit.status_code == 400
     assert bad_submit.json()["validation"]["can_submit"] is False
 
@@ -238,7 +248,7 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
 
     saved = client.put(
         f"/api/finance/submissions/{sub_id}",
-        json={"work_date": "2026-12-19", "remark": "早班单据-已核", "records": records_payload},
+        json={"version": detail["version"], "work_date": "2026-12-19", "remark": "早班单据-已核", "records": records_payload},
         headers=_auth(f1_token),
     )
     assert saved.status_code == 200, saved.text
@@ -257,7 +267,7 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
 
     # Submit blocked due to empty staff_code
     assert (
-        client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token)).status_code
+        client.post(submit_url, json={"version": saved_data["version"]}, headers=_auth(f1_token)).status_code
         == 400
     )
 
@@ -273,12 +283,13 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
         )
         for idx, r in enumerate(saved_data["records"])
     ]
-    client.put(
+    fixed = client.put(
         f"/api/finance/submissions/{sub_id}",
-        json={"records": fixed_records},
+        json={"version": saved_data["version"], "records": fixed_records},
         headers=_auth(f1_token),
     )
-    submitted = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
+    assert fixed.status_code == 200, fixed.text
+    submitted = client.post(submit_url, json={"version": fixed.json()["version"]}, headers=_auth(f1_token))
     assert submitted.status_code == 200, submitted.text
     assert submitted.json()["status"] == "pending_review"
 
@@ -286,7 +297,7 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
     assert (
         client.put(
             f"/api/finance/submissions/{sub_id}",
-            json={"records": fixed_records},
+            json={"version": submitted.json()["version"], "records": fixed_records},
             headers=_auth(f1_token),
         ).status_code
         == 400
@@ -336,35 +347,45 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
     assert f_list["status_counts"]["rejected"] == 1
 
     # Finance resubmits & admin approves
-    resub = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=_auth(f1_token))
+    resub = client.post(submit_url, json={"version": rejected.json()["version"]}, headers=_auth(f1_token))
     assert resub.status_code == 200
     assert resub.json()["status"] == "pending_review"
 
     approved = client.post(
         f"/api/admin/submissions/{sub_id}/review",
-        json={"action": "approve", "review_comment": "核对无误"},
+        json={"action": "approve", "review_comment": "核对无误", "version": resub.json()["version"],
+              "risk_acknowledgements": [
+                  "ALTERED_HANDWRITING", "CROSS_PROCESS_DIFF", "GRAND_TOTAL_MISMATCH",
+                  "LOW_CONFIDENCE", "MANUAL_AMOUNT_DELTA", "ROW_SUM_MISMATCH",
+                  "UNKNOWN_EMP_ID", "WORKLOAD_HIGH_WARNING",
+              ]},
         headers=_auth(admin_token),
     )
-    assert approved.status_code == 200
+    assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "approved"
 
     # 6. Single & batch XLSX export (default) + CSV export
     xlsx_single = client.get(
         f"/api/admin/submissions/{sub_id}/export",
-        params={"format": "xlsx"},
+        params={"format": "xlsx", "confirm_mock": True},
         headers=_auth(admin_token),
     )
     assert xlsx_single.status_code == 200
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_single.content))
-    assert wb.sheetnames == ["工资明细", "按员工汇总", "按品名与单价汇总"]
-    ws_detail = wb["工资明细"]
+    assert wb.sheetnames[:4] == [
+        "01_工资明细(核对打印版)",
+        "02_按员工汇总",
+        "03_按品名与单价汇总",
+        "04_原始明细(可筛选导入)",
+    ]
+    ws_detail = wb["01_工资明细(核对打印版)"]
     # 1 header + 27 detail rows + category subtotal rows + 1 grand total row
     assert ws_detail.max_row > 28
     assert ws_detail.cell(ws_detail.max_row, 6).value == "【总计】（共27条）"
 
     csv_single = client.get(
         f"/api/admin/submissions/{sub_id}/export",
-        params={"format": "csv"},
+        params={"format": "csv", "confirm_mock": True},
         headers=_auth(admin_token),
     )
     assert csv_single.status_code == 200
@@ -377,7 +398,7 @@ def test_full_finance_and_admin_lifecycle_and_exports(client: TestClient):
 
     csv_batch = client.get(
         "/api/admin/export",
-        params={"status": "approved", "format": "csv"},
+        params={"status": "approved", "format": "csv", "confirm_mock": True},
         headers=_auth(admin_token),
     )
     assert csv_batch.status_code == 200

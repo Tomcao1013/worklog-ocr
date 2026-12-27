@@ -12,7 +12,6 @@ from app.services.reconcile.types import FlagItem, MasterAliasRule
 _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 SHEET_NO_RE = re.compile(r"No\.?\s*(\d{6,8})", re.IGNORECASE)
 RAW_DIGITS_RE = re.compile(r"\b(\d{6,8})\b")
-_REGEX_META_RE = re.compile(r"[.*+?^${}()|\[\]\\]")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -137,37 +136,209 @@ def _extract_extra_spec_text(item: ExtraSpecAnnotation | dict[str, Any] | str) -
     return str(item).strip()
 
 
-def _rule_matches(pattern: str, text_norm: str, text_compact: str) -> bool:
-    pat_norm = _WS_RE.sub(" ", pattern.strip())
-    if not pat_norm:
+_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+MAX_ALIAS_INPUT_LEN = 500
+
+
+class _AliasParser:
+    def __init__(self, pattern: str):
+        self.pattern = pattern.translate(_DIGITS)
+        self.i = 0
+
+    def take(self, token: str) -> bool:
+        if not self.pattern.startswith(token, self.i):
+            return False
+        self.i += len(token)
+        return True
+
+    def char(self) -> str:
+        if self.i == len(self.pattern):
+            raise ValueError("别名正则缺少字符或结束括号")
+        self.i += 1
+        c = self.pattern[self.i - 1]
+        if c != "\\":
+            return c.lower()
+        self.i += 1
+        escape = self.pattern[self.i - 1:self.i]
+        if escape in ("d", "D", "s", "S", "w", "W"):
+            return "\\" + escape
+        if not escape or escape not in r"\.*+?()[]{}|^$-":
+            raise ValueError("别名正则不支持该转义或反向引用")
+        return escape
+
+    def atom(self):
+        if self.take("("):
+            group = self.expression()
+            if not self.take(")"):
+                raise ValueError("别名正则缺少右括号")
+            return group
+        if self.take("."):
+            return ("char", lambda c: True)
+        if self.pattern[self.i] in "^$":
+            return (self.char(),)
+        if self.pattern[self.i] in "*+?{}]":
+            raise ValueError("别名正则量词或括号位置错误")
+        bracket = self.take("[")
+        negate = bracket and self.take("^")
+        tests = []
+        while not bracket or not self.take("]"):
+            start = self.char()
+            if bracket and not self.pattern.startswith("-]", self.i) and self.take("-"):
+                end = self.char()
+                if len(start) != 1 or len(end) != 1 or start > end:
+                    raise ValueError("别名正则字符范围无效")
+                tests.append(lambda c, a=start, b=end: a <= c <= b)
+            elif start == r"\s":
+                tests.append(str.isspace)
+            elif start == r"\S":
+                tests.append(lambda c: not c.isspace())
+            elif start == r"\d":
+                tests.append(lambda c: "0" <= c <= "9")
+            elif start == r"\D":
+                tests.append(lambda c: not ("0" <= c <= "9"))
+            elif start == r"\w":
+                tests.append(lambda c: c == "_" or (c.isascii() and c.isalnum()))
+            elif start == r"\W":
+                tests.append(lambda c: not (c == "_" or (c.isascii() and c.isalnum())))
+            else:
+                tests.append(start.__eq__)
+            if not bracket:
+                return ("char", tests[0])
+        if not tests:
+            raise ValueError("别名正则字符集不能为空")
+        return ("char", lambda c: any(test(c) for test in tests) != negate)
+
+    def repeat(self, atom):
+        if atom[0] in ("^", "$"):
+            return atom
+        for token, bounds in (("*", (0, None)), ("+", (1, None)), ("?", (0, 1))):
+            if self.take(token):
+                return ("repeat", atom, *bounds)
+        if not self.take("{"):
+            return atom
+        end = self.pattern.find("}", self.i)
+        low, comma, high = self.pattern[self.i:end].partition(",")
+        if end < 0 or not (low + high).isascii() or not low.isdecimal() or (high and not high.isdecimal()):
+            raise ValueError("别名正则重复次数无效")
+        self.i = end + 1
+        m = int(low)
+        n = (int(high) if high else None) if comma else m
+        if m > 20 or (n is not None and not m <= n <= 20):
+            raise ValueError("别名正则重复次数须递增且不超过 20")
+        return ("repeat", atom, m, n)
+
+    def expression(self):
+        choices = []
+        while True:
+            parts = []
+            while self.i < len(self.pattern) and self.pattern[self.i] not in "|)":
+                parts.append(self.repeat(self.atom()))
+            choices.append(("seq", parts))
+            if not self.take("|"):
+                return ("or", choices)
+
+
+def _compile_alias(pattern: str):
+    if len(pattern) > 128:
+        raise ValueError("别名正则不能超过 128 个字符")
+    parser = _AliasParser(pattern)
+    tree = parser.expression()
+    if parser.i != len(parser.pattern):
+        raise ValueError("别名正则多余的右括号")
+    states = [("match", None, None)]
+
+    def emit(op, arg, out):
+        if len(states) >= 256:
+            raise ValueError("别名正则展开后不能超过 256 个状态")
+        states.append((op, arg, out))
+        return len(states) - 1
+
+    # Compile backwards into a shared continuation; even empty copies cost a state.
+    def build(node, out):
+        op = node[0]
+        if op == "seq":
+            for part in reversed(node[1]):
+                out = build(part, out)
+            return out if node[1] else emit("split", out, out)
+        if op == "or":
+            start = build(node[1][0], out)
+            for choice in node[1][1:]:
+                start = emit("split", start, build(choice, out))
+            return start
+        if op == "repeat":
+            _, child, low, high = node
+            if high == 0:
+                return emit("split", out, out)
+            if high is None:
+                loop = emit("split", None, out)
+                body = build(child, loop)
+                states[loop] = ("split", body, out)
+                out = body if low else loop
+                low = max(0, low - 1)
+            else:
+                for _ in range(high - low):
+                    out = emit("split", build(child, out), out)
+            for _ in range(low):
+                out = build(child, out)
+            return out
+        return emit(op, node[1] if op == "char" else None, out)
+
+    start = build(tree, 0)
+
+    def search(text: str) -> bool:
+        pending = []
+        for i in range(len(text) + 1):
+            pending.append(start)
+            seen = set()
+            following = []
+            # One visit per state per position, including cyclic epsilon transitions.
+            while pending:
+                state = pending.pop()
+                if state in seen:
+                    continue
+                seen.add(state)
+                op, arg, out = states[state]
+                if op == "match":
+                    return True
+                if op == "split":
+                    pending.extend((arg, out))
+                elif (op == "^" and i == 0) or (op == "$" and i == len(text)):
+                    pending.append(out)
+                elif op == "char" and i < len(text) and arg(text[i]):
+                    following.append(out)
+            pending = following
         return False
 
-    pat_compact = _WS_RE.sub("", pat_norm)
-    if pat_norm.lower() in text_norm.lower():
+    return search
+
+
+def validate_safe_alias_pattern(pattern: str) -> tuple[bool, str | None]:
+    try:
+        _compile_alias(pattern)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, None
+
+
+def _rule_matches(raw_pattern: str, text: str) -> bool:
+    if not raw_pattern:
+        return False
+    text = text[:MAX_ALIAS_INPUT_LEN].translate(_DIGITS).lower()[:MAX_ALIAS_INPUT_LEN]
+    try:
+        search = _compile_alias(raw_pattern)
+    except ValueError:
+        return raw_pattern.translate(_DIGITS).lower() in text
+    return search(text)
+
+
+def _header_matches(pattern: str, text: str) -> bool:
+    if _rule_matches(pattern, text):
         return True
-    if pat_compact and pat_compact.lower() in text_compact.lower():
-        return True
-
-    if _REGEX_META_RE.search(pat_norm):
-        try:
-            if re.search(pat_norm, text_norm, re.IGNORECASE):
-                return True
-        except re.error:
-            return False
-
-        # Header fields (product_name_raw, price_field_text_raw, extra_spec_annotations)
-        # have no guaranteed order across layouts, so allow `.*`-separated parts to
-        # match independently when all parts are present in the combined header text.
-        if ".*" in pat_norm:
-            segments = [s.strip() for s in pat_norm.split(".*") if s.strip()]
-            if segments:
-                try:
-                    if all(re.search(seg, text_norm, re.IGNORECASE) for seg in segments):
-                        return True
-                except re.error:
-                    return False
-
-    return False
+    # Separate header fields may arrive in any order across layouts.
+    if ".*" not in pattern or not validate_safe_alias_pattern(pattern)[0]:
+        return False
+    parts = [part.strip() for part in pattern.split(".*") if part.strip()]
+    return bool(parts) and all(validate_safe_alias_pattern(p)[0] and _rule_matches(p, text) for p in parts)
 
 
 def combine_and_normalize_spec(
@@ -214,14 +385,13 @@ def combine_and_normalize_spec(
         )
 
     text_norm = _WS_RE.sub(" ", spec_combined_raw)
-    text_compact = _WS_RE.sub("", text_norm)
 
     active_rules = sorted(
         (r for r in alias_rules if r.is_active and r.canonical_value),
         key=lambda r: r.priority,
         reverse=True,
     )
-    matched = [r for r in active_rules if _rule_matches(r.raw_pattern, text_norm, text_compact)]
+    matched = [r for r in active_rules if _header_matches(r.raw_pattern, text_norm)]
 
     if not matched:
         return (

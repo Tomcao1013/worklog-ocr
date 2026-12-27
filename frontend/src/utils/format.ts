@@ -31,26 +31,34 @@ export const formatLatency = (ms: NumericValue): string => {
   return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`
 }
 
-export const formatWait = (hours: NumericValue): string => {
-  if (!isFiniteNumber(hours)) return EMPTY
-  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} 分钟`
-  if (hours < 48) return `${Math.round(hours)} 小时`
+export const formatWaitTime = (hours: NumericValue): string => {
+  if (!isFiniteNumber(hours) || hours < 0) return EMPTY
+  if (hours === 0) return '0 分钟'
+  const minutes = Math.round(hours * 60)
+  if (minutes < 60) return `${Math.max(1, minutes)} 分钟`
+  const roundedHours = Math.round(hours)
+  if (roundedHours < 48) return `${roundedHours} 小时`
   return `${Math.round(hours / 24)} 天`
 }
 
 export const formatTokens = (tokens: NumericValue): string => {
-  if (!isFiniteNumber(tokens)) return EMPTY
-  if (tokens < 10000) return grpQty.format(tokens)
-  if (tokens < 1_000_000) return `${(tokens / 1000).toFixed(1)}k`
+  if (!isFiniteNumber(tokens) || tokens < 0) return EMPTY
+  if (tokens < 10_000) return grpQty.format(tokens)
+  const tenthsOfK = Math.round(tokens / 100)
+  if (tenthsOfK < 10_000) return `${(tenthsOfK / 10).toFixed(1)}k`
   return `${(tokens / 1_000_000).toFixed(1)}M`
 }
 
-export const formatBytes = (raw: unknown): string => {
+export const formatFileSize = (raw: unknown): string => {
+  if (typeof raw === 'string' && !raw.trim()) return EMPTY
   const bytes = typeof raw === 'string' ? Number(raw) : raw
-  if (!isFiniteNumber(bytes) || bytes <= 0) return EMPTY
+  if (!isFiniteNumber(bytes) || bytes < 0) return EMPTY
+  if (bytes === 0) return '0 B'
   const mb = bytes / (1024 * 1024)
   return `≈ ${mb.toFixed(mb >= 10 ? 1 : 2)} MB`
 }
+
+export { formatWaitTime as formatWait, formatFileSize as formatBytes }
 
 const pad2 = (value: number) => String(value).padStart(2, '0')
 
@@ -110,7 +118,7 @@ export function formatDateTimeFull(iso: IsoValue): string {
 
 export const STATUS_META: Record<SubmissionStatus, { label: string; tone: BadgeTone }> = {
   draft: { label: '草稿', tone: 'slate' },
-  pending_review: { label: '待复核', tone: 'blue' },
+  pending_review: { label: '待审核', tone: 'blue' },
   approved: { label: '已通过', tone: 'emerald' },
   rejected: { label: '已退回', tone: 'rose' },
 }

@@ -9,6 +9,56 @@ export interface HistoryStack<T> {
   future: HistoryEntry<T>[]
 }
 
+export function remapHistoryRecordIds<T extends { records: { id: number }[] }>(
+  stack: HistoryStack<T>,
+  idMap: ReadonlyMap<number, number>,
+): HistoryStack<T> {
+  const remap = (entry: HistoryEntry<T>) => {
+    const { snapshot } = entry
+    if (!snapshot.records.some((row) => idMap.has(row.id))) return entry
+    const records = snapshot.records.map((row) => {
+      const id = idMap.get(row.id)
+      return id === undefined ? row : { ...row, id }
+    })
+    return { ...entry, snapshot: { ...snapshot, records } }
+  }
+  return { past: stack.past.map(remap), future: stack.future.map(remap) }
+}
+
+type OcrRecord = { id: number; image_id?: number | null }
+
+export function mergeOcrRecords<R extends OcrRecord>(
+  current: readonly R[],
+  added: readonly R[],
+  completedImageIds: ReadonlySet<number>,
+): R[] {
+  const records = current.filter((row) => row.image_id == null || !completedImageIds.has(row.image_id))
+  const ids = new Set(records.map((row) => row.id))
+  for (const row of added) {
+    if (ids.has(row.id)) continue
+    ids.add(row.id)
+    records.push(row)
+  }
+  return records
+}
+
+export function mergeOcrRecordsIntoHistory<T extends { records: OcrRecord[]; images: { id: number }[] }>(
+  history: HistoryStack<T>,
+  addedRecords: ReadonlyArray<T['records'][number]>,
+  completedImages: ReadonlyArray<T['images'][number]>,
+): HistoryStack<T> {
+  if (!addedRecords.length && !completedImages.length) return history
+  const completed = new Map(completedImages.map((img) => [img.id, img]))
+  const completedImageIds = new Set(completed.keys())
+  const merge = (entry: HistoryEntry<T>) => {
+    const { snapshot } = entry
+    const records = mergeOcrRecords(snapshot.records, addedRecords, completedImageIds)
+    const images = snapshot.images.map((img) => completed.get(img.id) ?? img)
+    return { ...entry, snapshot: { ...snapshot, records, images } }
+  }
+  return { past: history.past.map(merge), future: history.future.map(merge) }
+}
+
 const MAX_HISTORY_SIZE = 50
 const COALESCE_WINDOW_MS = 800
 

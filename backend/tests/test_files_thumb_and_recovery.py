@@ -11,7 +11,7 @@ from app.core import config as config_module
 from app.core import database as db_module
 from app.core.seed import seed_default_master_data, seed_default_users
 from app.main import app
-from app.models import Submission, SubmissionImage, User
+from app.models import Submission, SubmissionImage, User, WorkRecord
 from app.services import ocr_pipeline
 from app.services.ocr.mock import MockOCRProvider
 from app.services.ocr_recovery import recover_stuck_ocr_images
@@ -119,14 +119,21 @@ def test_thumbnail_generation_caching_and_ownership(test_env):
     assert thumb_file.is_file()
     mtime_first = thumb_file.stat().st_mtime
 
-    # Admin can also fetch thumbnail, reusing cached file
+    # Admin cannot access finance's draft image (SEC-001)
+    assert client.get(f"/api/files/images/{image_id}?variant=thumb", headers=admin_h).status_code == 403
+
+    # Once submitted (non-draft), admin can fetch thumbnail, reusing cached file
+    _, Session, _ = test_env
+    with Session() as db:
+        db.get(Submission, sub["id"]).status = "pending_review"
+        db.commit()
     admin_thumb = client.get(f"/api/files/images/{image_id}?variant=thumb", headers=admin_h)
     assert admin_thumb.status_code == 200
     assert thumb_file.stat().st_mtime == mtime_first
 
 
 def test_recover_stuck_ocr_images(test_env):
-    _, Session, _ = test_env
+    client, Session, _ = test_env
 
     with Session() as db:
         uploader = db.query(User).filter(User.username == "finance1").one()
@@ -152,6 +159,7 @@ def test_recover_stuck_ocr_images(test_env):
             orig_file_path="q.jpg",
             proc_file_path="q_proc.jpg",
             original_filename="q.jpg",
+            ocr_raw_json=json.dumps({"error": "timeout", "raw": {"document_confidence": 0.81}}),
             ocr_status="processing",
             triage_status="yellow",
         )
@@ -166,6 +174,7 @@ def test_recover_stuck_ocr_images(test_env):
         db.add_all([img_pending, img_processing, img_done])
         db.commit()
         ids = (img_pending.id, img_processing.id, img_done.id)
+        sub_id = sub.id
 
     with Session() as db:
         recovered = recover_stuck_ocr_images(db)
@@ -178,10 +187,22 @@ def test_recover_stuck_ocr_images(test_env):
             assert img.triage_status == "red"
             flags = json.loads(img.sheet_flags_json or "[]")
             assert any(f.get("code") == "OCR_FAILED" for f in flags)
+            raw = json.loads(img.ocr_raw_json)
+            assert raw["error_code"] == "SERVER_RESTART"
+            assert "服务重启" in raw["error"]
+            if stuck_id == ids[1]:
+                assert raw["previous_error"]["error"] == "timeout"
 
         done_img = db.get(SubmissionImage, ids[2])
         assert done_img.ocr_status == "completed"
         assert done_img.triage_status == "green"
+
+    detail = client.get(
+        f"/api/finance/submissions/{sub_id}", headers=_login(client, "finance1", "finance123")
+    ).json()
+    images = {img["id"]: img for img in detail["images"]}
+    assert images[ids[1]]["ocr_error"] == raw["error"]
+    assert images[ids[1]]["ocr_evidence"]["document_confidence"] == 0.81
 
 
 def test_admin_reprocess_image_allowed_for_non_approved_and_rejected_for_approved(test_env):
@@ -203,8 +224,10 @@ def test_admin_reprocess_image_allowed_for_non_approved_and_rejected_for_approve
     assert up.status_code == 200, up.text
     image_id = up.json()["images"][0]["id"]
 
-    # Mark image as failed, submit -> pending_review
+    # Simulate a failed OCR job that produced no records.
     with Session() as db:
+        for rec in db.query(WorkRecord).filter_by(image_id=image_id):
+            db.delete(rec)
         img = db.get(SubmissionImage, image_id)
         img.ocr_status = "failed"
         img.triage_status = "red"
@@ -226,10 +249,11 @@ def test_admin_reprocess_image_allowed_for_non_approved_and_rejected_for_approve
     # Approve submission, then reprocess must return 400
     appr = client.post(
         f"/api/admin/submissions/{sub_id}/review",
-        json={"action": "approve", "review_comment": "通过"},
+        json={"action": "approve", "review_comment": "通过", "version": after["version"],
+              "risk_acknowledgements": ["ROW_SUM_MISMATCH", "WORKLOAD_HIGH_WARNING"]},
         headers=admin_h,
     )
-    assert appr.status_code == 200
+    assert appr.status_code == 200, appr.text
 
     blocked = client.post(
         f"/api/admin/submissions/{sub_id}/images/{image_id}/reprocess",

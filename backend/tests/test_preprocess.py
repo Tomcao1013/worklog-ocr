@@ -1,7 +1,52 @@
+import runpy
+import sys
+from unittest.mock import Mock
+
 import pytest
 from PIL import Image, ImageDraw, JpegImagePlugin
 
+from app.services.ocr import preprocess
 from app.services.ocr.preprocess import preprocess_image
+
+
+def test_heic_opener_transposes_and_converts_to_rgb(tmp_path, monkeypatch):
+    orig = tmp_path / "photo.HEIC"
+    orig.write_bytes(b"\x00\x00\x00\x18ftypheic")
+    proc = tmp_path / "out.jpg"
+    decoded = Image.new("L", (80, 40), 128)
+    decoded.getexif()[274] = 6
+    plugin = Mock()
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "pillow_heif", plugin)
+        patch.setattr(Image, "open", Mock(return_value=decoded))
+        process = runpy.run_path(preprocess.__file__)["preprocess_image"]
+        process(orig, proc, max_edge=40)
+
+    plugin.register_heif_opener.assert_called_once_with()
+    with Image.open(proc) as out:
+        assert (out.format, out.mode, out.size) == ("JPEG", "RGB", (20, 40))
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [("photo.HEIF", b""), ("photo.heic", b"")]
+    + [("upload.bin", b"\x00\x00\x00\x18ftyp" + brand)
+       for brand in (b"heic", b"heix", b"mif1", b"msf1", b"hevc", b"hevx")],
+)
+def test_heif_without_plugin_gives_conversion_advice(tmp_path, monkeypatch, name, data):
+    monkeypatch.setattr(preprocess, "pillow_heif", None)
+    orig = tmp_path / name
+    orig.write_bytes(data)
+    with pytest.raises(ValueError, match="无法直接解码 HEIC/HEIF.*JPG.*PNG"):
+        preprocess_image(orig, tmp_path / "out.jpg")
+
+
+def test_heif_decode_failure_gives_conversion_advice(tmp_path, monkeypatch):
+    monkeypatch.setattr(preprocess, "pillow_heif", Mock())
+    orig = tmp_path / "broken.heic"
+    orig.write_bytes(b"broken")
+    with pytest.raises(ValueError, match="无法直接解码 HEIC/HEIF.*JPG.*PNG"):
+        preprocess_image(orig, tmp_path / "out.jpg")
 
 
 def test_exif_transpose_and_resize_and_444_subsampling(tmp_path):

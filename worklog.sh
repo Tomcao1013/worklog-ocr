@@ -64,7 +64,8 @@ web_pid=$(find_service frontend "$web_port" "${web[*]}" "node $vite")
 
 check_port() {
     if [[ -z "$2" ]] && lsof -nPt -iTCP:"$1" -sTCP:LISTEN >/dev/null; then
-        fail "端口 $1 已被其他进程占用，请先检查。未停止该进程。"
+        lsof -nP -iTCP:"$1" -sTCP:LISTEN >&2 || true
+        fail "端口 $1 已被占用，请核实上方进程并关闭占用程序后重试。"
     fi
 }
 
@@ -77,9 +78,30 @@ stop_service() {
     local pid=$1 name=$2 deadline=$((SECONDS + 30))
     [[ -n "$pid" ]] || return 0
     echo "正在关闭${name}…"
-    kill -TERM "$pid" || return 1
+    if [[ "$name" == 后端 ]]; then
+        # 命令行已匹配固定端口；发令牌前再次确认监听者，避免误发给其他服务。
+        lsof -nPt -a -p "$pid" -iTCP:"$api_port" -sTCP:LISTEN >/dev/null || fail "后端未监听端口 $api_port，已取消停服。"
+        # 共用 shutdown.token、shutdown-check、排水及优雅关闭逻辑，不把令牌放入命令行。
+        "$python" -c '
+import sys
+from pathlib import Path
+from deploy.manage import ManageError, Shutdown
+try:
+    Shutdown(Path(sys.argv[1]), int(sys.argv[2])).begin()
+except (ManageError, OSError) as exc:
+    sys.exit(f"停服中止：{exc}")
+' "$run" "$api_port"
+        deadline=$((SECONDS + 30))
+    else
+        kill -TERM "$pid" || return 1
+    fi
     while kill -0 "$pid" 2>/dev/null; do
-        (( SECONDS < deadline )) || fail "$name 仍在退出，可能有识别任务正在收尾。请稍后查看状态。"
+        if (( SECONDS >= deadline )); then
+            [[ "$name" == 后端 && "$(find_service backend "$api_port" "${api[*]}" "$python $root/backend/.venv/bin/uvicorn app.main:app --reload")" == "$pid" ]] || fail "$name 未退出或进程已变化，请核实。"
+            echo "优雅关闭超时，正在终止已核实的后端进程。"
+            kill -KILL "$pid"
+            return
+        fi
         sleep 0.2
     done
 }
@@ -89,8 +111,8 @@ if [[ "$action" != stop ]]; then
     check_port "$web_port" "$web_pid"
 fi
 if [[ "$action" == stop || "$action" == restart ]]; then
-    stop_service "$web_pid" 前端
     stop_service "$api_pid" 后端
+    stop_service "$web_pid" 前端
     web_pid=''
     api_pid=''
     if [[ "$action" == stop ]]; then
@@ -140,7 +162,7 @@ rollback() {
 trap rollback EXIT
 if [[ -z "$api_pid" ]]; then
     echo "正在启动后端…"
-    launch backend "${api[@]}"
+    WORKLOG_SHUTDOWN_TOKEN_PATH="$run/shutdown.token" launch backend "${api[@]}"
     api_pid=$!
     new_api=$api_pid
 fi
@@ -160,7 +182,15 @@ until ready; do
     sleep 0.3
 done
 trap - EXIT
-echo "工单核对已就绪  $url"
+echo "工单核对已就绪 · 本机网址：$url"
+# Vite 代理会把远程请求变成本机请求，不能向局域网暴露开发服务器。
+"$python" -c '
+import socket, sys
+from deploy.manage import PACKAGE, health, lan_ip
+print(f"局域网网址（开发模式仅本机可用，未开放）：http://{lan_ip()}:{sys.argv[1]} 或 http://{socket.gethostname()}:{sys.argv[1]}")
+info = health(int(sys.argv[2]), (PACKAGE / "VERSION").read_text().strip())
+print("OCR 模式：", {True: "体验模拟", False: "正式"}.get(info.get("is_mock_mode"), "未知，请检查服务"))
+' "$web_port" "$api_port"
 if [[ "${WORKLOG_NO_OPEN:-0}" != 1 ]]; then
     if [[ "$OSTYPE" == darwin* ]]; then
         open "$url" || echo "请在浏览器中打开上方网址。"

@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.seed import seed_default_master_data, seed_default_users
 from app.main import app
-from app.models import SubmissionImage, WorkRecord
+from app.models import Employee, SubmissionImage, WorkRecord
 from app.services import ocr_pipeline
 from app.services.ocr.schema import parse_raw_sheet_extraction
 
@@ -88,6 +88,34 @@ def _teardown(test_engine):
     test_engine.dispose()
 
 
+def test_active_employee_lookup(tmp_path: Path, monkeypatch):
+    TestingSession, _, test_engine = _setup_test_env(tmp_path, monkeypatch)
+    try:
+        with TestingSession() as db:
+            db.query(Employee).delete()
+            db.add_all([
+                Employee(emp_code="E03", name="李四", workshop="二车间"),
+                Employee(emp_code="E02", name="王五", is_active=False),
+                Employee(emp_code="E01", name="张三", workshop="一车间"),
+            ])
+            db.commit()
+
+        with TestClient(app) as client:
+            url = "/api/finance/employees/lookup"
+            assert client.get(url).status_code == 401
+            resp = client.get(url, headers=_login_finance(client))
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == [
+                {"emp_code": "E01", "name": "张三", "workshop": "一车间"},
+                {"emp_code": "E03", "name": "李四", "workshop": "二车间"},
+            ]
+            admin = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            headers = {"Authorization": f"Bearer {admin.json()['access_token']}"}
+            assert client.get(url, headers=headers).json() == resp.json()
+    finally:
+        _teardown(test_engine)
+
+
 def test_upload_exif_image_async_ocr_and_variants(tmp_path: Path, monkeypatch):
     _, upload_dir, test_engine = _setup_test_env(tmp_path, monkeypatch)
     try:
@@ -158,6 +186,7 @@ def test_upload_exif_image_async_ocr_and_variants(tmp_path: Path, monkeypatch):
 
             del_resp = client.delete(
                 f"/api/finance/submissions/{sub_id}/images/{image_id}",
+                params={"version": detail["version"]},
                 headers=headers,
             )
             assert del_resp.status_code == 200
@@ -288,10 +317,12 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
     try:
         with TestClient(app) as client:
             headers = _login_finance(client)
-            sub_id = client.post("/api/finance/submissions", json={}, headers=headers).json()["id"]
+            sub = client.post("/api/finance/submissions", json={}, headers=headers).json()
+            sub_id = sub["id"]
+            submit_url = f"/api/finance/submissions/{sub_id}/submit"
 
             # Submit with no images -> blocked
-            blocked = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=headers)
+            blocked = client.post(submit_url, json={"version": sub["version"]}, headers=headers)
             assert blocked.status_code == 400
             assert any(e["code"] == "NO_IMAGES" for e in blocked.json()["validation"]["batch_errors"])
 
@@ -308,7 +339,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
                 db_img = db.get(SubmissionImage, image_id)
                 db_img.ocr_status = "processing"
                 db.commit()
-            blocked_ocr = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=headers)
+            blocked_ocr = client.post(submit_url, json={"version": detail["version"]}, headers=headers)
             assert blocked_ocr.status_code == 400
             assert any(
                 e["code"] == "OCR_IN_PROGRESS" for e in blocked_ocr.json()["validation"]["batch_errors"]
@@ -322,6 +353,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             bad_put = client.put(
                 f"/api/finance/submissions/{sub_id}",
                 json={
+                    "version": detail["version"],
                     "images": [
                         {
                             "id": image_id,
@@ -332,6 +364,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
                         }
                     ],
                     "records": [],
+                    "deleted_record_ids": [r["id"] for r in detail["records"]],
                 },
                 headers=headers,
             )
@@ -339,6 +372,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             # Re-fetch original records after reprocess so we have full rows to edit
             reproc = client.post(
                 f"/api/finance/submissions/{sub_id}/images/{image_id}/reprocess",
+                json={"version": bad_put.json()["version"]},
                 headers=headers,
             )
             assert reproc.status_code == 200
@@ -349,6 +383,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             no_sheet = client.put(
                 f"/api/finance/submissions/{sub_id}",
                 json={
+                    "version": refreshed["version"],
                     "images": [
                         {
                             "id": image_id,
@@ -388,7 +423,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             )
             assert no_sheet.status_code == 200
             blocked_sheet_no = client.post(
-                f"/api/finance/submissions/{sub_id}/submit", headers=headers
+                submit_url, json={"version": no_sheet.json()["version"]}, headers=headers
             )
             assert blocked_sheet_no.status_code == 400
             assert blocked_sheet_no.json()["validation"]["can_submit"] is False
@@ -426,6 +461,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             put_resp = client.put(
                 f"/api/finance/submissions/{sub_id}",
                 json={
+                    "version": no_sheet.json()["version"],
                     "remark": "已人工复核",
                     "images": [
                         {
@@ -457,7 +493,7 @@ def test_put_edit_flag_resolution_decimal_recalc_and_submit_gates(tmp_path: Path
             alt_flag = next(f for f in rec_503["flags"] if f["code"] == "ALTERED_HANDWRITING")
             assert alt_flag["resolved"] is True
 
-            submit_resp = client.post(f"/api/finance/submissions/{sub_id}/submit", headers=headers)
+            submit_resp = client.post(submit_url, json={"version": updated["version"]}, headers=headers)
             assert submit_resp.status_code == 200
             assert submit_resp.json()["status"] == "pending_review"
     finally:

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -13,7 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.core.database import Base
 
@@ -35,8 +36,24 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
+class UserGuideProgress(Base):
+    __tablename__ = "user_guide_progress"
+    __table_args__ = (
+        CheckConstraint("step IN ('new', 'started', 'uploaded', 'completed')"),
+        CheckConstraint("role != 'admin' OR step != 'uploaded'"),
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    role: Mapped[str] = mapped_column(String(16), primary_key=True)
+    step: Mapped[str] = mapped_column(String(24), nullable=False, default="new")
+    skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
 class Submission(Base):
     __tablename__ = "submissions"
+    mobile_upload_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     submission_no: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     uploader_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=False)
@@ -44,6 +61,7 @@ class Submission(Base):
     remark: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     status: Mapped[str] = mapped_column(String(24), index=True, nullable=False, default="draft")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    export_stale: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     reviewer_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -89,7 +107,12 @@ class SubmissionImage(Base):
     ocr_provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
     prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     ocr_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    ocr_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    ocr_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    image_rev: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    ocr_original_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     ocr_raw_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ocr_evidence_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     config_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Sheet-level header fields
     sheet_no: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
@@ -109,6 +132,13 @@ class SubmissionImage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     submission: Mapped[Submission] = relationship("Submission", back_populates="images")
+
+    @validates("ocr_status")
+    def _reset_ocr_baseline(self, key: str, status: str) -> str:
+        if status == "pending":
+            self.ocr_original_amount = None
+            self.ocr_evidence_json = None
+        return status
 
 
 class WorkRecord(Base):
@@ -141,6 +171,7 @@ class WorkRecord(Base):
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_manually_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ocr_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ocr_evidence_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -176,6 +207,7 @@ class WorkRecordDailyCell(Base):
 
 class Employee(Base):
     __tablename__ = "employees"
+    is_sample: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     emp_code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -191,6 +223,7 @@ class PieceRate(Base):
     __tablename__ = "piece_rates"
     __table_args__ = (UniqueConstraint("product_key", "process_type", "workshop", name="uq_piece_rate_key"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    is_sample: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     product_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     process_type: Mapped[str] = mapped_column(String(24), nullable=False)  # main | chemao | chengmao
     unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 4), nullable=False)
@@ -262,6 +295,7 @@ class SubmissionCounter(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    actor_name_snapshot: Mapped[str | None] = mapped_column(String(64), nullable=True)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     actor_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=True)
     action: Mapped[str] = mapped_column(String(64), index=True, nullable=False)

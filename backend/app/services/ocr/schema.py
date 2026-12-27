@@ -131,7 +131,27 @@ class RedInkCandidate(BaseModel):
         return out
 
 
-class DailyCellExtraction(BaseModel):
+def _soft_parse_bbox_norm(value: Any) -> list[int] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    if not all(type(v) in (int, float) and 0 <= v <= 1000 for v in value):
+        return None
+    x1, y1, x2, y2 = map(round, value)
+    return [x1, y1, x2, y2] if x1 < x2 and y1 < y2 else None
+
+
+class _LocatedExtraction(BaseModel):
+    bbox_norm: list[int] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_bbox(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "bbox_norm" in data:
+            return {**data, "bbox_norm": _soft_parse_bbox_norm(data["bbox_norm"])}
+        return data
+
+
+class DailyCellExtraction(_LocatedExtraction):
     col_index: int  # 1..10
     raw_text: str | None = None
     value: float | None = None
@@ -155,7 +175,7 @@ class DailyCellExtraction(BaseModel):
         return out
 
 
-class RowExtraction(BaseModel):
+class RowExtraction(_LocatedExtraction):
     row_seq: int
     section: Literal["upper_main", "bottom_process"]
     block_index: int = 1
